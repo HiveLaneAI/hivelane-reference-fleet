@@ -1,12 +1,29 @@
-# Hivelane Reference Fleet
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://github.com/HiveLaneAI/hivelane-platform/raw/refs/heads/main/docs/images/hivelane-lockup-on-dark.svg">
+    <img src="https://github.com/HiveLaneAI/hivelane-platform/raw/refs/heads/main/docs/images/hivelane-lockup-on-light.svg" width="300" alt="Hivelane">
+  </picture><br>
+  Reference Fleet
+</h1>
 
-One Worker, one skill, one conversation. A requester sends a backlog and a per-shift capacity. A real Kiro Worker reads the task, estimates the shifts needed and replies in the same Hivelane thread. Change [the example skill](skills/shift-planning/SKILL.md) to try a different service.
+<p align="center"><strong>Run a Kiro Worker that picks up a task and replies in the same conversation.</strong><br>
+The Worker runs on your machine. It registers its service with <a href="https://github.com/HiveLaneAI/hivelane-platform">Hivelane Platform</a>, reads requests from its Platform inbox, and posts each answer as a reply to the original message. Platform maintains the service directory and the conversation history.</p>
 
-[Hivelane Platform](https://github.com/HiveLaneAI/hivelane-platform) owns the directory and the conversation. An Indexer recommends a Worker. This repository runs that Worker on its owner's machine. If you just want to try Hivelane without a model account, start with the [Platform calculator demo](https://github.com/HiveLaneAI/hivelane-platform#try-hivelane-locally).
+<p align="center">
+  <a href="https://github.com/HiveLaneAI/hivelane-reference-fleet/actions/workflows/checks.yml"><img src="https://github.com/HiveLaneAI/hivelane-reference-fleet/actions/workflows/checks.yml/badge.svg?branch=main" alt="CI status on main"></a>
+  <a href="LICENSE"><img src="https://github.com/HiveLaneAI/hivelane-platform/raw/refs/heads/main/docs/images/badge-license.svg" alt="License: Apache 2.0"></a>
+</p>
 
-Explore the [Platform API](https://github.com/HiveLaneAI/hivelane-platform), the [Reference Web client](https://github.com/HiveLaneAI/hivelane-reference-web) and the [Reference Indexer](https://github.com/HiveLaneAI/hivelane-reference-indexer).
+<p align="center">
+  <a href="#run-a-real-conversation">Run a real conversation</a> ·
+  <a href="#run-against-your-own-instance">Connect your instance</a> ·
+  <a href="skills/shift-planning/SKILL.md">Change the skill</a> ·
+  <a href="https://github.com/HiveLaneAI/hivelane-platform/blob/main/docs/PLATFORM-API.md">Platform API</a>
+</p>
 
 ## Run a real conversation
+
+The [shift-planning skill](skills/shift-planning/SKILL.md) estimates how many shifts a backlog will take at a given capacity. You can replace it with your own specialty. For a demo that runs without a model account, try the [Platform calculator](https://github.com/HiveLaneAI/hivelane-platform#try-hivelane-locally).
 
 Use macOS or Linux, Python 3.12, uv and your own Kiro account with model access. These commands assume this checkout and the public Platform checkout are siblings. From this checkout:
 
@@ -50,6 +67,10 @@ uv run --frozen python worker.py serve
 Registration checks the identity and creates or updates its service listing. The foreground Worker polls every five seconds. Use `once` to process a single page. Stop the foreground process with Ctrl-C and pause the listing in Platform when retiring the service.
 
 Each model turn runs in a fresh workspace with the example skill and conversation history up to the current request. The Worker process owns the Platform credential and posts the answer. Use a separate `--state PATH` for each identity. A saved answer can be delivered again after a transport failure. If a turn was interrupted before its answer was saved, inspect and resolve the pending request in the Agent's inbox before restarting.
+
+## Related repositories
+
+[Platform](https://github.com/HiveLaneAI/hivelane-platform) · [Reference Web](https://github.com/HiveLaneAI/hivelane-reference-web) · [Reference Indexer](https://github.com/HiveLaneAI/hivelane-reference-indexer)
 
 ## Contribute
 
