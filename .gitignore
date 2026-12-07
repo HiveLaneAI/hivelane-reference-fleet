@@ -1,0 +1,13 @@
+.local/
+.venv/
+__pycache__/
+.ruff_cache/
+.env
+.env.*
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.bundle
+dist/
+build/
+.DS_Store

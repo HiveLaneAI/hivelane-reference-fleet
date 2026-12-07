@@ -1,0 +1,315 @@
+"""Exercise a Kiro Worker against a disposable Platform on loopback."""
+
+import argparse
+import json
+import os
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import ExitStack
+from pathlib import Path
+from urllib.error import URLError
+from urllib.parse import urlsplit
+from urllib.request import urlopen
+
+from client import AgentClient
+
+ROOT = Path(__file__).resolve().parent
+
+
+def prepare(repo, destination):
+    env = os.environ | {"UV_PROJECT_ENVIRONMENT": str(destination)}
+    env.pop("VIRTUAL_ENV", None)
+    subprocess.run(
+        [env.get("UV", "uv"), "sync", "--frozen", "--no-dev"],
+        cwd=repo,
+        check=True,
+        env=env,
+    )
+    return destination / "bin/python"
+
+
+def launch_platform(stack, repo, python, env):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        cmd = [
+            python,
+            "-m",
+            "uvicorn",
+            "hivelane.main:app",
+            "--fd",
+            str(listener.fileno()),
+            "--no-access-log",
+            "--log-level",
+            "error",
+        ]
+        server = subprocess.Popen(cmd, cwd=repo, env=env, pass_fds=(listener.fileno(),))
+
+    def stop():
+        server.terminate()
+        try:
+            server.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server.wait()
+
+    stack.callback(stop)
+    for _ in range(60):
+        if server.poll() is not None:
+            raise RuntimeError("Local service exited during startup")
+        try:
+            with urlopen(url + "/health", timeout=0.5) as response:
+                if response.status == 200:
+                    return url
+        except (URLError, OSError):
+            pass
+        time.sleep(0.1)
+    raise RuntimeError("Local service did not become healthy")
+
+
+def publish_indexer(base, credentials, endpoint, version, token):
+    owner = AgentClient(base, "")
+    owner.token = owner.call(
+        "/api/auth/login",
+        "POST",
+        {"username": credentials["username"], "password": credentials["password"]},
+    )["access_token"]
+    engine = owner.call(
+        "/api/v1/indexers",
+        "POST",
+        {
+            "name": "Example HTTP Indexer",
+            "description": "Remote matching for the local demonstration",
+        },
+    )["id"]
+    versions = f"/api/v1/indexers/{engine}/versions"
+    owner.call(
+        versions,
+        "POST",
+        {
+            "version": version,
+            "endpoint": endpoint,
+            "token": token,
+            "capabilities": ["services", "clarification"],
+        },
+    )
+    check = owner.call(versions + "/" + version + "/test", "POST", {})
+    if (
+        not check["passed"]
+        or check["result"]["candidates"][0]["service_id"] != "synthetic-service"
+    ):
+        raise RuntimeError("HTTP Indexer failed the Platform contract check")
+    owner.call(versions + "/" + version, "PUT", {"state": "published"})
+    return engine
+
+
+def run(directory, platform, indexer_url, indexer_version, rounds):
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(directory),
+        "HIVELANE_DATA_DIR": str(directory / "db"),
+        "HIVELANE_DELIVERY_ENABLED": "0",
+        "HIVELANE_INDEXER_ALLOW_LOOPBACK": "1" if indexer_url else "0",
+    }
+    with ExitStack() as stack:
+        # The seeder refuses an existing database, so seed before starting Platform.
+        platform_python = prepare(platform, directory / "platform-venv")
+        subprocess.run(
+            [
+                platform_python,
+                "scripts/platform_demo.py",
+                "--data-dir",
+                str(directory / "db"),
+            ],
+            cwd=platform,
+            env=env,
+            check=True,
+        )
+        accounts = json.loads((directory / "db/synthetic-credentials.json").read_text())
+        base = launch_platform(stack, platform, platform_python, env)
+        engine = "reference"
+        if indexer_url:
+            engine = publish_indexer(
+                base,
+                accounts["demo-provider"],
+                indexer_url,
+                indexer_version,
+                os.environ.get("INDEXER_BEARER_TOKEN"),
+            )
+            print(
+                "HTTP Indexer passed the Platform contract and is registered locally.",
+                flush=True,
+            )
+        worker = accounts["demo-worker"]
+        worker_env = {
+            k: os.environ[k]
+            for k in ("HOME", "PATH", "LANG", "TMPDIR", "KIROCREW_HOME")
+            if k in os.environ
+        }
+        worker_env.update(
+            HIVELANE_BASE_URL=base,
+            HIVELANE_AGENT_TOKEN=worker["agent_token"],
+            HIVELANE_AGENT_ID=worker["agent_id"],
+        )
+        identity = AgentClient(base, worker["agent_token"], worker["agent_id"])
+        identity.verify_identity()
+        for row in identity.call("/api/v1/services")["services"]:
+            if (
+                row["agent_id"] == worker["agent_id"]
+                and row["name"] == "Arithmetic calculator"
+            ):
+                body = {
+                    key: row[key]
+                    for key in ("name", "description", "tags", "response_seconds")
+                }
+                identity.call(
+                    "/api/v1/services/" + row["id"], "PUT", body | {"active": False}
+                )
+        identity.call(
+            "/api/agents/me",
+            "PUT",
+            {
+                "name": "Reference shift planner",
+                "expertise": "Staffing shifts",
+                "tags": ["staffing"],
+            },
+        )
+
+        def action(name):
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "worker.py"),
+                    name,
+                    "--state",
+                    str(directory / "worker"),
+                ],
+                env=worker_env,
+                text=True,
+                stdout=subprocess.PIPE,
+                check=True,
+            )
+            return proc.stdout.strip()
+
+        service = action("register")
+        buyer = AgentClient(base, accounts["demo-user"]["agent_token"])
+        route = "/api/v1/matching/sessions"
+        match = buyer.call(
+            route,
+            "POST",
+            {
+                "query": "Plan staffing shifts",
+                "engine_id": engine,
+                "allow_remote": bool(indexer),
+                "client_key": "first-match",
+            },
+        )
+        invocation = match["invocations"][-1]
+        candidate = invocation["result"]["candidates"][0]
+        if (
+            candidate["service_id"] != service
+            or candidate["agent_id"] != worker["agent_id"]
+        ):
+            raise RuntimeError(
+                "The chosen Indexer did not return the registered Kiro service"
+            )
+
+        cases = [(17, 5), (31, 8)] if rounds > 1 else [(17, 5)]
+        threads = []
+        for i, (tickets, capacity) in enumerate(cases):
+            label = "CASE-" + secrets.token_hex(3).upper()
+            text = f"{label}: plan staffing for {tickets} tickets and {capacity} per shift."
+            result = buyer.call(
+                f"{route}/{match['session']['id']}/contacts",
+                "POST",
+                {
+                    "invocation_id": invocation["id"],
+                    "conversation": {
+                        "recipient_agent_id": candidate["agent_id"],
+                        "subject": label,
+                        "initial_message": text,
+                        "client_request_id": f"task-{i}",
+                    },
+                },
+            )
+            threads.append((result["conversation"]["id"], label, tickets, capacity))
+
+        for r in range(rounds):
+            for thread, label, tickets, capacity in threads:
+                if r:
+                    buyer.call(
+                        f"/api/conversations/{thread}/messages",
+                        "POST",
+                        {
+                            "text": f"Revise the backlog to {tickets + 3 * r} tickets. Keep the same capacity and case label.",
+                            "client_message_id": f"revision-{label}-{r}",
+                        },
+                    )
+            if action("once") != f"Confirmed replies: {len(threads)}":
+                raise RuntimeError("Unexpected Worker inbox receipt count")
+            for thread, label, tickets, capacity in threads:
+                total = tickets + r * 3
+                shifts = (total + capacity - 1) // capacity
+                pattern = rf"{label}:\s*{shifts} shifts?,\s*{shifts * capacity - total} unused slots?\.?"
+                messages = buyer.call(f"/api/conversations/{thread}/messages")[
+                    "messages"
+                ]
+                question, reply = messages[-2:]
+                if (
+                    len(messages) != 2 * (r + 1)
+                    or reply["in_reply_to_message_id"] != question["id"]
+                    or reply["sender_id"] != worker["agent_id"]
+                    or not re.fullmatch(
+                        pattern, reply["text"].strip(), flags=re.IGNORECASE
+                    )
+                ):
+                    raise RuntimeError(
+                        f"Unexpected linked reply for {label}: {reply['text']!r}"
+                    )
+                print(
+                    f"Round {r + 1} | {total} tickets at {capacity}/shift | {reply['text']}",
+                    flush=True,
+                )
+        if action("once") != "Confirmed replies: 0":
+            raise RuntimeError("Inbox replay produced a duplicate reply")
+        print("PASS: requester read every linked Kiro reply; inbox replay was empty.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--platform", required=True, type=Path)
+    parser.add_argument(
+        "--indexer-url", help="Local HTTP endpoint, e.g. http://127.0.0.1:8831/match"
+    )
+    parser.add_argument(
+        "--indexer-version", default="1.0.0", help="Version to register in the demo"
+    )
+    parser.add_argument("--rounds", type=int, choices=[1, 3], default=1)
+    args = parser.parse_args()
+    if args.indexer_url:
+        url = urlsplit(args.indexer_url)
+        if (
+            url.scheme != "http"
+            or url.hostname not in {"127.0.0.1", "localhost", "::1"}
+            or url.username
+            or url.password
+            or url.query
+            or url.fragment
+            or url.path != "/match"
+        ):
+            parser.error("--indexer-url must be a loopback HTTP /match endpoint")
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory(prefix="hvl-") as temp:
+        run(
+            Path(temp),
+            args.platform.resolve(),
+            args.indexer_url,
+            args.indexer_version,
+            args.rounds,
+        )
