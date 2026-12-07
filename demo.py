@@ -206,7 +206,7 @@ def run(directory, platform, indexer_url, indexer_version, rounds):
             {
                 "query": "Plan staffing shifts",
                 "engine_id": engine,
-                "allow_remote": bool(indexer),
+                "allow_remote": bool(indexer_url),
                 "client_key": "first-match",
             },
         )
