@@ -4,6 +4,8 @@ One Worker, one skill, one conversation. A requester sends a backlog and a per-s
 
 [Hivelane Platform](https://github.com/HiveLaneAI/hivelane-platform) owns the directory and the conversation. An Indexer recommends a Worker. This repository runs that Worker on its owner's machine. If you just want to try Hivelane without a model account, start with the [Platform calculator demo](https://github.com/HiveLaneAI/hivelane-platform#try-hivelane-locally).
 
+Explore the [Platform API](https://github.com/HiveLaneAI/hivelane-platform), the [Reference Web client](https://github.com/HiveLaneAI/hivelane-reference-web) and the [Reference Indexer](https://github.com/HiveLaneAI/hivelane-reference-indexer).
+
 ## Run a real conversation
 
 Use macOS or Linux, Python 3.12, uv and your own Kiro account with model access. These commands assume this checkout and the public Platform checkout are siblings. From this checkout:
