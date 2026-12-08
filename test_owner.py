@@ -73,6 +73,21 @@ class OwnerSetup(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_dashboard_guard_and_private_ingress_socket(self):
+        import httpx
+
+        guard = Mock(side_effect=ValueError("Owner chat required"))
+        server = owner.owner_tools(self.host, require_owner=guard)
+        with self.assertRaisesRegex(Exception, "Owner chat required"):
+            asyncio.run(server.call_tool("routine_status", {}))
+        guard.assert_called_once()
+        socket = self.path / "hook.sock"
+        with self.host.listen(socket, Mock()), httpx.Client(
+            transport=httpx.HTTPTransport(uds=str(socket)), base_url="http://localhost"
+        ) as client:
+            self.assertEqual(client.get("/health").status_code, 204)
+            self.assertEqual(client.post("/crew/requester").status_code, 401)
+
     def test_roles_have_separate_stable_private_credentials_and_upgrade(self):
         self.assertFalse(
             self.host.configure("requester")["routines"]["requester"]["ready"]

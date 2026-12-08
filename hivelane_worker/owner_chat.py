@@ -41,12 +41,15 @@ def exclusive(path):
         yield
 
 
-def owner_tools(host, open_browser=None, **settings):
+def owner_tools(host, open_browser=None, *, require_owner=None, **settings):
     server = FastMCP(
         "hivelane-owner", instructions=PROMPT, log_level="WARNING", **settings
     )
 
     def owner_turn():
+        if require_owner is not None:
+            require_owner()
+            return
         # Only the terminal that holds the listener lock can grant an interactive turn.
         # Deny tools during webhook-originated model turns, even on automatic host approval.
         try:
