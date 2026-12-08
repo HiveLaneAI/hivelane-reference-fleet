@@ -5,6 +5,7 @@ import json
 import sqlite3
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import ThreadingUnixStreamServer
 
 
 def connect(path):
@@ -115,4 +116,6 @@ def routed_receiver(address, routes):
         def log_message(self, *_):
             pass
 
+    if isinstance(address, str):
+        return ThreadingUnixStreamServer(address, Handler)
     return ThreadingHTTPServer(address, Handler)

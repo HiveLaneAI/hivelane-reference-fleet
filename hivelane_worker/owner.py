@@ -164,13 +164,21 @@ class OwnerHost:
                             signal.wait(2)
 
                 handlers.append((threading.Thread(target=drain, daemon=True), signal))
-            server = stack.enter_context(routed_receiver(("127.0.0.1", port), routes))
+            server = stack.enter_context(
+                routed_receiver(
+                    str(port) if isinstance(port, Path) else ("127.0.0.1", port), routes
+                )
+            )
             http = threading.Thread(target=server.serve_forever, daemon=True)
             http.start()
             for handler, _ in handlers:
                 handler.start()
             try:
-                yield server.server_port
+                yield (
+                    server.server_address
+                    if isinstance(port, Path)
+                    else server.server_port
+                )
             finally:
                 server.shutdown()
                 http.join()
