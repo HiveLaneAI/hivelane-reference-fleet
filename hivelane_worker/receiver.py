@@ -4,7 +4,7 @@ import hmac
 import json
 import sqlite3
 from contextlib import closing
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 def connect(path):
@@ -85,6 +85,7 @@ def routed_receiver(address, routes):
 
         def do_GET(self):
             self.send_response(204 if self.path == "/health" else 404)
+            self.send_header("Content-Length", "0")
             self.end_headers()
 
         def do_POST(self):
@@ -108,9 +109,10 @@ def routed_receiver(address, routes):
                     except sqlite3.Error:
                         status = 503
             self.send_response(status)
+            self.send_header("Content-Length", "0")
             self.end_headers()
 
         def log_message(self, *_):
             pass
 
-    return HTTPServer(address, Handler)
+    return ThreadingHTTPServer(address, Handler)
