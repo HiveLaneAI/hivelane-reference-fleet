@@ -88,8 +88,22 @@ class WorkerSession:
         self.path = self.directory / "worker-oauth.json"
         self.lock = self.directory / "oauth.lock"
 
-    def authorize(self, approve=None, *, scopes=SCOPES, open_browser=None):
+    def authorize(
+        self, approve=None, *, scopes=SCOPES, open_browser=None, callback_url=None
+    ):
         """Explicit operator command. A synthetic browser callback can be supplied by a demo."""
+        if callback_url is not None:
+            parts = urlsplit(callback_url)
+            if (
+                not approve
+                or parts.scheme != "https"
+                or not parts.hostname
+                or parts.username is not None
+                or parts.password is not None
+                or parts.query
+                or parts.fragment
+            ):
+                raise ValueError("Use an HTTPS callback and a hosted consent handler")
         state = secrets.token_urlsafe(32)
         verifier = secrets.token_urlsafe(48)
         challenge = (
@@ -102,7 +116,7 @@ class WorkerSession:
             HTTPServer(("127.0.0.1", 0), Callback) as server,
             httpx.Client(trust_env=False, timeout=20) as http,
         ):
-            callback = f"http://127.0.0.1:{server.server_port}/callback"
+            callback = callback_url or f"http://127.0.0.1:{server.server_port}/callback"
             client = http.post(
                 self.origin + "/register",
                 json={
