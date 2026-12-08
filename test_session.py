@@ -5,6 +5,20 @@ from hivelane_worker.session import WorkerSession
 
 
 class WorkerSetup(unittest.TestCase):
+    def test_hosted_callback_requires_https_and_a_consent_handler(self):
+        import tempfile
+
+        from hivelane_worker.session import WorkerSession
+
+        with tempfile.TemporaryDirectory() as state:
+            client = WorkerSession("https://hivelane.example/mcp", state, "test")
+            for handler, url in [
+                (None, "https://host.example/return"),
+                (lambda _: None, "http://host.example/return"),
+            ]:
+                with self.assertRaisesRegex(ValueError, "HTTPS callback"):
+                    client.authorize(handler, callback_url=url)
+
     def test_selects_role_and_sends_credentials_only_on_registration(self):
         for existing, selected in (
             (None, "worker"),
