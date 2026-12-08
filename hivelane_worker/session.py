@@ -8,6 +8,7 @@ import hmac
 import json
 import os
 import secrets
+import sys
 import tempfile
 import time
 import webbrowser
@@ -87,7 +88,7 @@ class WorkerSession:
         self.path = self.directory / "worker-oauth.json"
         self.lock = self.directory / "oauth.lock"
 
-    def authorize(self, approve=None):
+    def authorize(self, approve=None, *, scopes=SCOPES, open_browser=None):
         """Explicit operator command. A synthetic browser callback can be supplied by a demo."""
         state = secrets.token_urlsafe(32)
         verifier = secrets.token_urlsafe(48)
@@ -108,7 +109,7 @@ class WorkerSession:
                     "client_name": "Hivelane external Worker",
                     "redirect_uris": [callback],
                     "token_endpoint_auth_method": "none",
-                    "scope": SCOPES,
+                    "scope": scopes,
                     "grant_types": ["authorization_code", "refresh_token"],
                     "response_types": ["code"],
                 },
@@ -123,7 +124,7 @@ class WorkerSession:
                         "client_id": cid,
                         "redirect_uri": callback,
                         "resource": self.url,
-                        "scope": SCOPES,
+                        "scope": scopes,
                         "state": state,
                         "code_challenge": challenge,
                         "code_challenge_method": "S256",
@@ -137,12 +138,13 @@ class WorkerSession:
                     raise RuntimeError("OAuth callback destination changed")
                 result = parse_qs(redirect.query)
             else:
-                print(
-                    "Authorize the selected Hivelane Agent in your browser:",
-                    url,
-                    flush=True,
-                )
-                webbrowser.open(url)
+                if not (open_browser or webbrowser.open)(url):
+                    print(
+                        "Authorize the selected Hivelane Agent in your browser:",
+                        url,
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 server.expected_state, server.result, server.timeout = state, None, 1
                 deadline = time.monotonic() + 240
                 while server.result is None and time.monotonic() < deadline:
