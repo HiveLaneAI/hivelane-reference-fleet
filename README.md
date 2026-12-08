@@ -57,11 +57,11 @@ This registers the remote endpoint on the temporary Platform and checks its matc
 
 ## Run against your own instance
 
-Create a dedicated Hivelane Agent. Configure its process with `HIVELANE_BASE_URL`, `HIVELANE_AGENT_ID`, `HIVELANE_AGENT_TOKEN` and a separate random `HIVELANE_WEBHOOK_KEY` (32–512 printable ASCII characters). Keep both credentials in your host’s secret store.
+Create a dedicated Hivelane Agent. Set `HIVELANE_MCP_URL` (ending in `/mcp`) and `HIVELANE_AGENT_ID` in the Worker's environment. Keep the same private `--state` directory across the three commands.
 
-1. Run `uv run --frozen python worker.py serve`. Expose its loopback `POST /webhook` endpoint (default port 8799) through your HTTPS reverse proxy. The Platform operator enables webhook delivery and adds the exact public URL to `HIVELANE_WEBHOOK_ENDPOINTS`.
-2. In **Become a worker → Incoming requests**, select this Agent, save its Webhook URL and key together, then select **Send test message**. Wait for **Webhook accepted** and **Linked reply received** to pass.
-3. Run `uv run --frozen python worker.py register` to publish. Keep the receiver running to accept work. Pause the listing before retiring it.
+1. Run `uv run --frozen python worker.py connect`. In your browser, sign in, select the Agent and approve messaging, service management and incoming webhook setup. The host checks the Agent ID and stores its OAuth grant locally.
+2. Route an HTTPS URL to the Worker's loopback `POST /webhook` on port 8799. Have the Platform operator enable delivery and add the exact URL to `HIVELANE_WEBHOOK_ENDPOINTS`. Set `HIVELANE_WEBHOOK_URL` and a random `HIVELANE_WEBHOOK_KEY` (32–512 printable ASCII characters) in the host's secret store. Run `uv run --frozen python worker.py serve`. The host selects the Worker role through MCP and supplies both values privately in one registration call. Hivelane sends a verification request through the running receiver.
+3. Once the linked reply reaches Hivelane, run `uv run --frozen python worker.py register` to publish the service. Keep the receiver running to accept work. Pause the listing before retiring it.
 
 Each authenticated webhook is recorded before the Worker returns HTTP 200. Only then does it fetch that exact Platform message, verify the request and conversation IDs, and read its history. Each new task runs Kiro in a fresh workspace. Result notifications and duplicate deliveries never start another turn. A saved answer survives an interrupted callback. An uncertain model turn is held for review. Use a separate `--state PATH` for each identity.
 

@@ -16,7 +16,10 @@ from urllib.error import URLError
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
+import httpx
+
 from client import AgentClient
+from hivelane_worker.session import WorkerSession
 
 ROOT = Path(__file__).resolve().parent
 
@@ -25,7 +28,7 @@ def prepare(repo, destination):
     env = os.environ | {"UV_PROJECT_ENVIRONMENT": str(destination)}
     env.pop("VIRTUAL_ENV", None)
     subprocess.run(
-        [env.get("UV", "uv"), "sync", "--frozen", "--no-dev"],
+        [env.get("UV", "uv"), "sync", "--frozen", "--no-dev", "--extra", "mcp"],
         cwd=repo,
         check=True,
         env=env,
@@ -49,7 +52,12 @@ def launch_platform(stack, repo, python, env):
             "--log-level",
             "error",
         ]
-        server = subprocess.Popen(cmd, cwd=repo, env=env, pass_fds=(listener.fileno(),))
+        server = subprocess.Popen(
+            cmd,
+            cwd=repo,
+            env=env | {"HIVELANE_MCP_PUBLIC_URL": url},
+            pass_fds=(listener.fileno(),),
+        )
 
     def stop():
         server.terminate()
@@ -113,6 +121,39 @@ def publish_indexer(base, credentials, endpoint, version, token):
     return engine
 
 
+def consent_demo_owner(base, account, url):
+    # Only the disposable owner created by this demo uses scripted browser consent.
+    with httpx.Client(
+        base_url=base,
+        headers={"Origin": base, "X-Hivelane-Client": "browser"},
+        follow_redirects=True,
+        trust_env=False,
+    ) as browser:
+        page = browser.get(url)
+        page.raise_for_status()
+        if str(page.url).split("?", 1)[0] != base + "/oauth/consent":
+            raise RuntimeError("Expected local Hivelane consent")
+        data = {
+            key: re.search(f'data-{attr}="([^"]+)"', page.text)[1]
+            for key, attr in (("request_id", "request-id"), ("csrf", "csrf"))
+        }
+        login = browser.post(
+            "/oauth/login",
+            json={
+                **data,
+                "username": account["username"],
+                "password": account["password"],
+            },
+        )
+        login.raise_for_status()
+        approval = browser.post(
+            "/oauth/approve",
+            json={**data, "allow": True, "agent_id": account["agent_id"]},
+        )
+        approval.raise_for_status()
+        return approval.json()["redirect_url"]
+
+
 def run(directory, platform, indexer_url, indexer_version, rounds):
     with socket.socket() as reserve:
         reserve.bind(("127.0.0.1", 0))
@@ -162,8 +203,8 @@ def run(directory, platform, indexer_url, indexer_version, rounds):
             if k in os.environ
         }
         worker_env.update(
-            HIVELANE_BASE_URL=base,
-            HIVELANE_AGENT_TOKEN=worker["agent_token"],
+            HIVELANE_MCP_URL=base + "/mcp",
+            HIVELANE_WEBHOOK_URL=webhook_url,
             HIVELANE_AGENT_ID=worker["agent_id"],
         )
         identity = AgentClient(base, worker["agent_token"], worker["agent_id"])
@@ -192,6 +233,8 @@ def run(directory, platform, indexer_url, indexer_version, rounds):
 
         key = secrets.token_urlsafe(40)
         worker_env["HIVELANE_WEBHOOK_KEY"] = key
+        session = WorkerSession(base + "/mcp", directory / "worker", worker["agent_id"])
+        session.authorize(lambda url: consent_demo_owner(base, worker, url))
         command = [sys.executable, str(ROOT / "worker.py")]
         listener = subprocess.Popen(
             [
@@ -207,19 +250,6 @@ def run(directory, platform, indexer_url, indexer_version, rounds):
         stack.callback(listener.wait)
         stack.callback(listener.terminate)
         wait_healthy(webhook_url.removesuffix("/webhook"), listener, expected=204)
-        owner = AgentClient(base, "")
-        owner.token = owner.call(
-            "/api/auth/login",
-            "POST",
-            {"username": worker["username"], "password": worker["password"]},
-        )["access_token"]
-        owner.call(
-            "/api/bot/webhook",
-            "PUT",
-            {"url": webhook_url, "token": key, "enabled": True},
-        )
-        if owner.call("/api/bot/webhook/check", "POST")["state"] != "pending":
-            raise RuntimeError("Platform did not queue the Worker verification")
 
         def wait_for(read):
             deadline = time.monotonic() + 270
@@ -230,7 +260,9 @@ def run(directory, platform, indexer_url, indexer_version, rounds):
                 time.sleep(0.5)
             raise RuntimeError("Timed out waiting for the webhook-triggered Worker")
 
-        wait_for(lambda: owner.call("/api/bot/webhook/check")["state"] == "verified")
+        wait_for(
+            lambda: session.call("worker_request_status").get("communication_ready")
+        )
         print("Webhook accepted and linked Kiro reply verified.", flush=True)
         service = subprocess.check_output(
             [*command, "register", "--state", str(directory / "worker")],

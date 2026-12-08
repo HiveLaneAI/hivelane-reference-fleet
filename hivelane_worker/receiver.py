@@ -33,16 +33,24 @@ def initialize(path, origin, agent):
         db.execute("UPDATE wakes SET state='review' WHERE state='running'")
 
 
-def enqueue(path, payload):
+def routing_ids(payload):
     if not isinstance(payload, dict) or payload.get("type") != "message.created":
-        return 400
+        return None
     request, thread, message = (
         payload.get(k) for k in ("request_id", "conversation_id", "message_id")
     )
     if not all(isinstance(v, str) and 0 < len(v) <= 128 for v in (request, thread)):
-        return 400
+        return None
     if type(message) is not int or not 0 < message < 2**63:
+        return None
+    return request, thread, message
+
+
+def enqueue(path, payload):
+    ids = routing_ids(payload)
+    if ids is None:
         return 400
+    request, thread, message = ids
     with closing(connect(path)) as db, db:
         db.execute(
             "INSERT OR IGNORE INTO wakes(request_id,conversation_id,message_id) VALUES(?,?,?)",
@@ -56,7 +64,21 @@ def enqueue(path, payload):
 
 
 def receiver(address, key, path, wake):
-    expected = ("Bearer " + key).encode("ascii")
+    def accept(payload):
+        status = enqueue(path, payload)
+        if status == 200:
+            wake.set()
+        return status
+
+    return routed_receiver(address, {"/webhook": (key, accept)})
+
+
+def routed_receiver(address, routes):
+    """Each exact path authenticates one Worker before dispatching its wake."""
+    endpoints = {
+        path: (("Bearer " + key).encode("ascii"), fn)
+        for path, (key, fn) in routes.items()
+    }
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 5
@@ -67,7 +89,8 @@ def receiver(address, key, path, wake):
 
         def do_POST(self):
             status = 404
-            if self.path == "/webhook":
+            if self.path in endpoints:
+                expected, accept = endpoints[self.path]
                 values = self.headers.get_all("Authorization", [])
                 if len(values) != 1 or not hmac.compare_digest(
                     values[0].encode("latin-1"), expected
@@ -79,9 +102,7 @@ def receiver(address, key, path, wake):
                         if not 0 < length <= 256 * 1024:
                             status = 413
                         else:
-                            status = enqueue(path, json.loads(self.rfile.read(length)))
-                        if status == 200:
-                            wake.set()
+                            status = accept(json.loads(self.rfile.read(length)))
                     except (UnicodeError, ValueError, RecursionError):
                         status = 400
                     except sqlite3.Error:

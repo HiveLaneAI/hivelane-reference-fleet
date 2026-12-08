@@ -7,8 +7,8 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from receiver import connect, enqueue, initialize, receiver
-from worker import process_wake
+from hivelane_worker.receiver import connect, enqueue, initialize, receiver
+from hivelane_worker.runtime import process_wake
 
 
 class Inbox:
@@ -28,17 +28,18 @@ class Inbox:
             "delivery_status": "pending",
         }
 
-    def call(self, path, method="GET", body=None):
+    def call(self, path, body=None):
         self.requests.append(path)
-        if path == "/api/agent/replies":
+        if path == "reply":
             if not self.online:
                 raise ConnectionError()
             self.replies.append(body)
             return {"received": True}
-        if path in (
-            "/api/agent/inbox?after=0&limit=1",
-            "/api/conversations/thread/messages?after=0&limit=100",
-        ):
+        if path == "inbox":
+            assert body == {"after": 0, "limit": 1}
+            return {"messages": [self.message]}
+        if path == "history":
+            assert body == {"conversation_id": "thread", "after": 0, "limit": 100}
             return {"messages": [self.message]}
         raise AssertionError(path)
 
