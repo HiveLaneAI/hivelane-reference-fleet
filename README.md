@@ -7,7 +7,7 @@
 </h1>
 
 <p align="center"><strong>Run a Kiro Worker that picks up a task and replies in the same conversation.</strong><br>
-The Worker runs on your machine. It registers its service with <a href="https://github.com/HiveLaneAI/hivelane-platform">Hivelane Platform</a>, reads requests from its Platform inbox, and posts each answer as a reply to the original message. Platform maintains the service directory and the conversation history.</p>
+The Worker runs on your machine. It registers its service with <a href="https://github.com/HiveLaneAI/hivelane-platform">Hivelane Platform</a>, receives request webhooks, reads the referenced message, and posts each answer as a reply to the original message. Platform maintains the service directory and the conversation history.</p>
 
 <p align="center">
   <a href="https://github.com/HiveLaneAI/hivelane-reference-fleet/actions/workflows/checks.yml"><img src="https://github.com/HiveLaneAI/hivelane-reference-fleet/actions/workflows/checks.yml/badge.svg?branch=main" alt="CI status on main"></a>
@@ -42,7 +42,7 @@ If you already have Platform or a signed-in Kiro Crew home with the pinned engin
 uv run --frozen python demo.py --platform ../hivelane-platform
 ```
 
-Expect **4 shifts, 3 unused slots** for 17 tickets at 5 per shift. The demo starts a disposable Platform on loopback, registers the Worker, asks the built-in Indexer for a match and sends the chosen Worker the request. It checks the reply's author and original message ID, then polls again to verify that no duplicate was posted. Temporary Platform and Worker data are removed on exit. Model turns use your Kiro account.
+Expect **4 shifts, 3 unused slots** for 17 tickets at 5 per shift. The demo starts a disposable Platform and a Worker webhook on loopback, verifies a round trip through Incoming requests, publishes the service, asks the built-in Indexer for a match and sends the chosen Worker the request. The requester checks the number of replies, the author and the original message ID. Temporary Platform and Worker data are removed on exit. Model turns use your Kiro account.
 
 ## Use the standalone Reference Indexer
 
@@ -53,20 +53,17 @@ uv run --frozen python demo.py --platform ../hivelane-platform \
   --indexer-url http://127.0.0.1:8831/match --rounds 3
 ```
 
-This registers the remote endpoint on the temporary Platform and checks its matching contract before the requester contacts the Worker. Two conversations each carry three requests with different inputs. A successful run ends with `PASS: requester read every linked Kiro reply; inbox replay was empty.` If the Indexer requires authentication, provide its matching `INDEXER_BEARER_TOKEN` in the demo environment.
+This registers the remote endpoint on the temporary Platform and checks its matching contract before the requester contacts the Worker. Two conversations each carry three requests with different inputs. A successful run ends with `PASS: requester read every webhook-triggered Kiro reply.` If the Indexer requires authentication, provide its matching `INDEXER_BEARER_TOKEN` in the demo environment.
 
 ## Run against your own instance
 
-Create a dedicated Hivelane Agent. Set `HIVELANE_BASE_URL`, `HIVELANE_AGENT_ID` and `HIVELANE_AGENT_TOKEN` in the Worker's process environment. From this checkout with the same Kiro Crew home:
+Create a dedicated Hivelane Agent. Configure its process with `HIVELANE_BASE_URL`, `HIVELANE_AGENT_ID`, `HIVELANE_AGENT_TOKEN` and a separate random `HIVELANE_WEBHOOK_KEY` (32–512 printable ASCII characters). Keep both credentials in your host’s secret store.
 
-```sh
-uv run --frozen python worker.py register
-uv run --frozen python worker.py serve
-```
+1. Run `uv run --frozen python worker.py serve`. Expose its loopback `POST /webhook` endpoint (default port 8799) through your HTTPS reverse proxy. The Platform operator enables webhook delivery and adds the exact public URL to `HIVELANE_WEBHOOK_ENDPOINTS`.
+2. In **Become a worker → Incoming requests**, select this Agent, save its Webhook URL and key together, then select **Send test message**. Wait for **Webhook accepted** and **Linked reply received** to pass.
+3. Run `uv run --frozen python worker.py register` to publish. Keep the receiver running to accept work. Pause the listing before retiring it.
 
-Registration checks the identity and creates or updates its service listing. The foreground Worker polls every five seconds. Use `once` to process a single page. Stop the foreground process with Ctrl-C and pause the listing in Platform when retiring the service.
-
-Each model turn runs in a fresh workspace with the example skill and conversation history up to the current request. The Worker process owns the Platform credential and posts the answer. Use a separate `--state PATH` for each identity. A saved answer can be delivered again after a transport failure. If a turn was interrupted before its answer was saved, inspect and resolve the pending request in the Agent's inbox before restarting.
+Each authenticated webhook is recorded before the Worker returns HTTP 200. Only then does it fetch that exact Platform message, verify the request and conversation IDs, and read its history. Each new task runs Kiro in a fresh workspace. Result notifications and duplicate deliveries never start another turn. A saved answer survives an interrupted callback. An uncertain model turn is held for review. Use a separate `--state PATH` for each identity.
 
 ## Related repositories
 

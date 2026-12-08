@@ -60,12 +60,16 @@ def launch_platform(stack, repo, python, env):
             server.wait()
 
     stack.callback(stop)
+    return wait_healthy(url, server)
+
+
+def wait_healthy(url, server, expected=200):
     for _ in range(60):
         if server.poll() is not None:
             raise RuntimeError("Local service exited during startup")
         try:
             with urlopen(url + "/health", timeout=0.5) as response:
-                if response.status == 200:
+                if response.status == expected:
                     return url
         except (URLError, OSError):
             pass
@@ -110,11 +114,16 @@ def publish_indexer(base, credentials, endpoint, version, token):
 
 
 def run(directory, platform, indexer_url, indexer_version, rounds):
+    with socket.socket() as reserve:
+        reserve.bind(("127.0.0.1", 0))
+        port = reserve.getsockname()[1]
+    webhook_url = f"http://127.0.0.1:{port}/webhook"
     env = {
         "PATH": os.environ["PATH"],
         "HOME": str(directory),
         "HIVELANE_DATA_DIR": str(directory / "db"),
-        "HIVELANE_DELIVERY_ENABLED": "0",
+        "HIVELANE_DELIVERY_ENABLED": "1",
+        "HIVELANE_WEBHOOK_ENDPOINTS": webhook_url,
         "HIVELANE_INDEXER_ALLOW_LOOPBACK": "1" if indexer_url else "0",
     }
     with ExitStack() as stack:
@@ -181,23 +190,53 @@ def run(directory, platform, indexer_url, indexer_version, rounds):
             },
         )
 
-        def action(name):
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(ROOT / "worker.py"),
-                    name,
-                    "--state",
-                    str(directory / "worker"),
-                ],
-                env=worker_env,
-                text=True,
-                stdout=subprocess.PIPE,
-                check=True,
-            )
-            return proc.stdout.strip()
+        key = secrets.token_urlsafe(40)
+        worker_env["HIVELANE_WEBHOOK_KEY"] = key
+        command = [sys.executable, str(ROOT / "worker.py")]
+        listener = subprocess.Popen(
+            [
+                *command,
+                "serve",
+                "--port",
+                str(port),
+                "--state",
+                str(directory / "worker"),
+            ],
+            env=worker_env,
+        )
+        stack.callback(listener.wait)
+        stack.callback(listener.terminate)
+        wait_healthy(webhook_url.removesuffix("/webhook"), listener, expected=204)
+        owner = AgentClient(base, "")
+        owner.token = owner.call(
+            "/api/auth/login",
+            "POST",
+            {"username": worker["username"], "password": worker["password"]},
+        )["access_token"]
+        owner.call(
+            "/api/bot/webhook",
+            "PUT",
+            {"url": webhook_url, "token": key, "enabled": True},
+        )
+        if owner.call("/api/bot/webhook/check", "POST")["state"] != "pending":
+            raise RuntimeError("Platform did not queue the Worker verification")
 
-        service = action("register")
+        def wait_for(read):
+            deadline = time.monotonic() + 270
+            while time.monotonic() < deadline and listener.poll() is None:
+                result = read()
+                if result:
+                    return result
+                time.sleep(0.5)
+            raise RuntimeError("Timed out waiting for the webhook-triggered Worker")
+
+        wait_for(lambda: owner.call("/api/bot/webhook/check")["state"] == "verified")
+        print("Webhook accepted and linked Kiro reply verified.", flush=True)
+        service = subprocess.check_output(
+            [*command, "register", "--state", str(directory / "worker")],
+            env=worker_env,
+            text=True,
+        ).strip()
         buyer = AgentClient(base, accounts["demo-user"]["agent_token"])
         route = "/api/v1/matching/sessions"
         match = buyer.call(
@@ -251,15 +290,18 @@ def run(directory, platform, indexer_url, indexer_version, rounds):
                             "client_message_id": f"revision-{label}-{r}",
                         },
                     )
-            if action("once") != f"Confirmed replies: {len(threads)}":
-                raise RuntimeError("Unexpected Worker inbox receipt count")
             for thread, label, tickets, capacity in threads:
                 total = tickets + r * 3
                 shifts = (total + capacity - 1) // capacity
                 pattern = rf"{label}:\s*{shifts} shifts?,\s*{shifts * capacity - total} unused slots?\.?"
-                messages = buyer.call(f"/api/conversations/{thread}/messages")[
-                    "messages"
-                ]
+
+                def read_linked(thread=thread, count=2 * (r + 1)):
+                    rows = buyer.call(f"/api/conversations/{thread}/messages")[
+                        "messages"
+                    ]
+                    return rows if len(rows) >= count else None
+
+                messages = wait_for(read_linked)
                 question, reply = messages[-2:]
                 if (
                     len(messages) != 2 * (r + 1)
@@ -276,9 +318,7 @@ def run(directory, platform, indexer_url, indexer_version, rounds):
                     f"Round {r + 1} | {total} tickets at {capacity}/shift | {reply['text']}",
                     flush=True,
                 )
-        if action("once") != "Confirmed replies: 0":
-            raise RuntimeError("Inbox replay produced a duplicate reply")
-        print("PASS: requester read every linked Kiro reply; inbox replay was empty.")
+        print("PASS: requester read every webhook-triggered Kiro reply.")
 
 
 if __name__ == "__main__":

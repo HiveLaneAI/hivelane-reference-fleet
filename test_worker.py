@@ -1,14 +1,21 @@
-import sqlite3
+import json
+import tempfile
+import threading
 import unittest
 from contextlib import closing
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
-from worker import process_page
+from receiver import connect, enqueue, initialize, receiver
+from worker import process_wake
 
 
 class Inbox:
     base_url = "http://localhost"
 
     def __init__(self):
+        self.requests = []
         self.replies = []
         self.online = True
         self.message = {
@@ -22,44 +29,107 @@ class Inbox:
         }
 
     def call(self, path, method="GET", body=None):
+        self.requests.append(path)
         if path == "/api/agent/replies":
             if not self.online:
                 raise ConnectionError()
             self.replies.append(body)
             return {"received": True}
-        if path.startswith("/api/agent/inbox?after=1"):
-            return {"messages": []}
-        if path.startswith(
-            ("/api/agent/inbox?after=0", "/api/conversations/thread/messages?")
+        if path in (
+            "/api/agent/inbox?after=0&limit=1",
+            "/api/conversations/thread/messages?after=0&limit=100",
         ):
             return {"messages": [self.message]}
         raise AssertionError(path)
 
 
-class ReplyIntegrity(unittest.TestCase):
-    def test_retries_delivery_without_repeating_model_turn(self):
-        api = Inbox()
-        api.online = False
-        with closing(sqlite3.connect(":memory:")) as db:
-            with self.assertRaises(ConnectionError):
-                process_page(api, "worker", db, None, lambda *_: "4 shifts")
-            api.online = True
-            self.assertEqual(process_page(api, "worker", db, None, self.fail), 1)
-            self.assertEqual(process_page(api, "worker", db, None, self.fail), 0)
-            self.assertEqual(
-                api.replies, [{"request_id": "event", "result": "4 shifts"}]
-            )
-            with self.assertRaisesRegex(RuntimeError, "separate state"):
-                process_page(api, "different-agent", db, None, self.fail)
+class WebhookWorker(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "events.sqlite3"
+        self.api = Inbox()
+        self.event = {
+            "type": "message.created",
+            "request_id": "event",
+            "conversation_id": "thread",
+            "message_id": 1,
+        }
+        initialize(self.path, self.api.base_url, "worker")
 
-    def test_uncertain_model_turn_stops_without_posting(self):
+    def test_only_authenticated_wake_triggers_model_and_retries_do_not_repeat_it(self):
+        key = "x" * 40
+        with receiver(("127.0.0.1", 0), key, self.path, threading.Event()) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+
+                def send(key):
+                    request = Request(
+                        f"http://127.0.0.1:{server.server_port}/webhook",
+                        data=json.dumps(self.event).encode(),
+                        headers={"Authorization": "Bearer " + key},
+                    )
+                    with urlopen(request) as response:
+                        return response.status
+
+                with closing(connect(self.path)) as db:
+                    with self.assertRaises(HTTPError) as denied:
+                        send("wrong")
+                    self.assertEqual(denied.exception.code, 401)
+                    self.assertFalse(
+                        process_wake(self.api, "worker", db, None, self.fail)
+                    )
+                    self.assertEqual(self.api.requests, [])
+                    self.assertEqual(send(key), 200)
+                    self.api.online = False
+                    self.assertTrue(
+                        process_wake(
+                            self.api, "worker", db, None, lambda *_: "4 shifts"
+                        )
+                    )
+                    self.assertEqual(send(key), 200)
+                    self.api.online = True
+                    with db:
+                        db.execute("UPDATE wakes SET due=0")
+                    process_wake(self.api, "worker", db, None, self.fail)
+                    self.assertEqual(send(key), 200)
+                    self.assertFalse(
+                        process_wake(self.api, "worker", db, None, self.fail)
+                    )
+                    self.assertEqual(
+                        self.api.replies,
+                        [{"request_id": "event", "result": "4 shifts"}],
+                    )
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_mismatch_and_result_notifications_do_not_invoke_model(self):
+        self.assertEqual(
+            enqueue(self.path, self.event | {"conversation_id": "other"}), 200
+        )
+        self.assertEqual(enqueue(self.path, self.event), 409)
+        with closing(connect(self.path)) as db:
+            process_wake(self.api, "worker", db, None, self.fail)
+            self.api.message.update(request_id="result", requires_response=False)
+            enqueue(self.path, self.event | {"request_id": "result"})
+            process_wake(self.api, "worker", db, None, self.fail)
+        self.assertEqual(self.api.replies, [])
+
+    def test_uncertain_model_call_is_held_for_review_after_restart(self):
+        enqueue(self.path, self.event)
+
         def interrupted(*_):
             raise TimeoutError()
 
-        api = Inbox()
-        with closing(sqlite3.connect(":memory:")) as db:
-            with self.assertRaises(TimeoutError):
-                process_page(api, "worker", db, None, interrupted)
-            with self.assertRaisesRegex(RuntimeError, "uncertain"):
-                process_page(api, "worker", db, None, self.fail)
-        self.assertEqual(api.replies, [])
+        with closing(connect(self.path)) as db:
+            process_wake(self.api, "worker", db, None, interrupted)
+        initialize(self.path, self.api.base_url, "worker")
+        with closing(connect(self.path)) as db:
+            self.assertFalse(process_wake(self.api, "worker", db, None, self.fail))
+            self.assertEqual(
+                db.execute("SELECT state FROM wakes").fetchone()[0], "review"
+            )
+        with self.assertRaisesRegex(RuntimeError, "separate state"):
+            initialize(self.path, self.api.base_url, "another-agent")

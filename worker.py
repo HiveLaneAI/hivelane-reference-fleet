@@ -1,19 +1,20 @@
-"""Publish one service and process a page from its Hivelane inbox."""
+"""Run one webhook-triggered Kiro Worker or publish its verified service."""
 
 import argparse
 import fcntl
 import json
 import os
-import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import closing
 from pathlib import Path
 from urllib.parse import quote
 
 from client import AgentClient
+from receiver import connect, initialize, receiver
 
 ROOT = Path(__file__).resolve().parent
 SERVICE = {
@@ -36,8 +37,12 @@ def register(client, agent_id):
     if len(existing) > 1:
         raise RuntimeError("Multiple shift planning listings exist for this Worker")
     if existing:
-        return client.call("/api/v1/services/" + existing[0]["id"], "PUT", SERVICE)
-    return client.call("/api/v1/services", "POST", SERVICE)
+        return client.call(
+            "/api/v1/services/" + existing[0]["id"] + "?verify_delivery=true",
+            "PUT",
+            SERVICE,
+        )
+    return client.call("/api/v1/services?verify_delivery=true", "POST", SERVICE)
 
 
 def history(client, item, agent_id):
@@ -98,66 +103,94 @@ def model_turn(messages, state):
     return answer
 
 
-def process_page(client, agent_id, db, state, turn=model_turn):
-    db.execute(
-        "CREATE TABLE IF NOT EXISTS progress (singleton INTEGER PRIMARY KEY CHECK(singleton=1),"
-        "origin TEXT, agent TEXT, cursor INTEGER)"
-    )
-    # The single pending row survives a crash between model execution and posting.
-    db.execute(
-        "CREATE TABLE IF NOT EXISTS pending (request_id TEXT PRIMARY KEY, answer TEXT)"
-    )
-    db.execute(
-        "INSERT OR IGNORE INTO progress VALUES(1,?,?,0)", (client.base_url, agent_id)
-    )
-    origin, subject, cursor = db.execute(
-        "SELECT origin,agent,cursor FROM progress"
+def process_wake(client, agent_id, db, state, turn=model_turn):
+    event = db.execute(
+        "SELECT * FROM wakes WHERE state IN ('queued','answered') AND due<=? ORDER BY rowid LIMIT 1",
+        (time.time(),),
     ).fetchone()
-    if (origin, subject) != (client.base_url, agent_id):
-        raise RuntimeError(
-            "Use a separate state directory for each platform and Worker"
-        )
-    db.commit()
-    page = client.call(f"/api/agent/inbox?after={cursor}&limit=100")
-    count = 0
-    for item in page["messages"]:
-        request = item["request_id"]
-        if item["requires_response"] and item["delivery_status"] != "replied":
-            pending = db.execute(
-                "SELECT answer FROM pending WHERE request_id=?", (request,)
-            ).fetchone()
-            if pending is None:
-                context = history(client, item, agent_id)
-                with db:
-                    db.execute("INSERT INTO pending VALUES(?,NULL)", (request,))
-                answer = turn(context, state)
-                with db:
-                    db.execute(
-                        "UPDATE pending SET answer=? WHERE request_id=?",
-                        (answer, request),
-                    )
-            else:
-                answer = pending[0]
-                if answer is None:
-                    raise RuntimeError(
-                        f"Model outcome uncertain for request {request}; review before retry"
-                    )
-            receipt = client.call(
-                "/api/agent/replies", "POST", {"request_id": request, "result": answer}
-            )
-            if not receipt.get("received"):
-                raise RuntimeError("Platform did not acknowledge the reply")
-            count += 1
+    if not event:
+        return False
+    request = event["request_id"]
+
+    def update(stage, answer=None):
         with db:
-            db.execute("DELETE FROM pending WHERE request_id=?", (request,))
-            db.execute("UPDATE progress SET cursor=?", (item["id"],))
-    return count
+            db.execute(
+                "UPDATE wakes SET state=?,answer=? WHERE request_id=?",
+                (stage, answer, request),
+            )
+
+    try:
+        if event["state"] == "queued":
+            mid = event["message_id"]
+            items = client.call(f"/api/agent/inbox?after={mid - 1}&limit=1")["messages"]
+            if not items or (
+                items[0]["id"],
+                items[0]["conversation_id"],
+                items[0]["request_id"],
+            ) != (mid, event["conversation_id"], request):
+                update("rejected")
+                return True
+            item = items[0]
+            if not item["requires_response"] or item["delivery_status"] == "replied":
+                update("done")
+                return True
+            context = history(client, item, agent_id)
+            update("running")
+            try:
+                answer = turn(context, state)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                update("review")
+                print(
+                    "A Kiro turn requires operator review.", file=sys.stderr, flush=True
+                )
+                return True
+            update("answered", answer)
+        else:
+            answer = event["answer"]
+        result = client.call(
+            "/api/agent/replies", "POST", {"request_id": request, "result": answer}
+        )
+        if not result.get("received"):
+            raise RuntimeError("Platform did not acknowledge the reply")
+        update("done")
+    except (OSError, RuntimeError):
+        # Keep the saved answer for an idempotent retry. Other wakes can proceed.
+        with db:
+            db.execute(
+                "UPDATE wakes SET due=? WHERE request_id=?", (time.time() + 15, request)
+            )
+    return True
+
+
+def serve(client, agent_id, state, port):
+    key = os.environ["HIVELANE_WEBHOOK_KEY"]
+    if not 32 <= len(key) <= 512 or any(not 33 <= ord(c) <= 126 for c in key):
+        raise ValueError("Configure a printable Webhook key of 32 to 512 characters")
+    path = state / "webhooks.sqlite3"
+    initialize(path, client.base_url, agent_id)
+    wake = threading.Event()
+    with (
+        receiver(("127.0.0.1", port), key, path, wake) as server,
+        closing(connect(path)) as db,
+    ):
+        http = threading.Thread(target=server.serve_forever, daemon=True)
+        http.start()
+        try:
+            while True:
+                wake.clear()
+                while process_wake(client, agent_id, db, state):
+                    pass
+                wake.wait(15)  # Retry only events already received over HTTP.
+        finally:
+            server.shutdown()
+            http.join()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["register", "once", "serve"])
+    parser.add_argument("action", choices=["register", "serve"])
     parser.add_argument("--state", type=Path, default=ROOT / ".local/worker")
+    parser.add_argument("--port", type=int, default=8799)
     args = parser.parse_args()
     os.umask(0o077)
     state = args.state.resolve()
@@ -167,19 +200,12 @@ def main():
         os.environ["HIVELANE_BASE_URL"], os.environ["HIVELANE_AGENT_TOKEN"], expected
     )
     client.verify_identity()
+    if args.action == "register":
+        print(register(client, expected)["id"])
+        return
     with (state / "worker.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if args.action == "register":
-            print(register(client, expected)["id"])
-        else:
-            with closing(sqlite3.connect(state / "inbox.sqlite3")) as db:
-                while True:
-                    count = process_page(client, expected, db, state)
-                    if count or args.action == "once":
-                        print(f"Confirmed replies: {count}", flush=True)
-                    if args.action == "once":
-                        return
-                    time.sleep(5)
+        serve(client, expected, state, args.port)
 
 
 if __name__ == "__main__":
