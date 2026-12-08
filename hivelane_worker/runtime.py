@@ -38,7 +38,9 @@ def history(client, item, agent_id):
     raise RuntimeError("Request unavailable in conversation history")
 
 
-def process_wake(client, agent_id, db, state, turn):
+def process_wake(
+    client, agent_id, db, state, turn, *, reply_routine=False, acknowledge_check=False
+):
     event = db.execute(
         "SELECT * FROM wakes WHERE state IN ('queued','answered') AND due<=? ORDER BY rowid LIMIT 1",
         (time.time(),),
@@ -66,13 +68,28 @@ def process_wake(client, agent_id, db, state, turn):
                 update("rejected")
                 return True
             item = items[0]
+            if reply_routine and not item["requires_response"]:
+                if not item.get("in_reply_to_message_id"):
+                    update("rejected")
+                else:
+                    update("notification", item["text"])
+                return True
             if not item["requires_response"] or item["delivery_status"] == "replied":
                 update("done")
+                return True
+            if reply_routine and item["sender_id"] != "hivelane-connection-check":
+                update("rejected")
                 return True
             context = history(client, item, agent_id)
             update("running")
             try:
-                answer = turn(context, state, request)
+                if (
+                    acknowledge_check
+                    and item["sender_id"] == "hivelane-connection-check"
+                ):
+                    answer = "Connection received."
+                else:
+                    answer = turn(context, state, request)
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                 update("review")
                 print(

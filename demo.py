@@ -121,7 +121,7 @@ def publish_indexer(base, credentials, endpoint, version, token):
     return engine
 
 
-def consent_demo_owner(base, account, url):
+def consent_demo_owner(base, account, url, *, manage_replies=False):
     # Only the disposable owner created by this demo uses scripted browser consent.
     with httpx.Client(
         base_url=base,
@@ -148,7 +148,12 @@ def consent_demo_owner(base, account, url):
         login.raise_for_status()
         approval = browser.post(
             "/oauth/approve",
-            json={**data, "allow": True, "agent_id": account["agent_id"]},
+            json={
+                **data,
+                "allow": True,
+                "agent_id": account["agent_id"],
+                "manage_reply_notifications": manage_replies,
+            },
         )
         approval.raise_for_status()
         return approval.json()["redirect_url"]
