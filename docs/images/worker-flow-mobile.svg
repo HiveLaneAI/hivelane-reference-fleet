@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="440" height="464" viewBox="0 0 440 464" role="img" aria-labelledby="title desc">
+  <title id="title">One webhook and one linked reply</title>
+  <desc id="desc">A webhook identifies the request. Kiro checks the workload and replies in the same conversation. The requester verifies that the answer belongs to the original message.</desc>
+  <defs>
+    <pattern id="grid" width="19" height="19" patternUnits="userSpaceOnUse">
+      <circle cx="4" cy="4" r="1" fill="#b6d6c3" opacity=".14"/>
+    </pattern>
+    <linearGradient id="back" x2="1" y2="1">
+      <stop stop-color="#1e322b"/>
+      <stop offset="1" stop-color="#192924"/>
+    </linearGradient>
+  </defs>
+  <rect width="440" height="464" rx="21" fill="url(#back)"/>
+  <rect width="96" height="464" rx="21" fill="url(#grid)"/>
+  <g fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+    <path stroke="#f5c761" d="M53 119V191M48 184L53 191L58 184"/>
+    <path stroke="#b5d7c1" stroke-dasharray="3 7" d="M53 269V338"/>
+    <path stroke="#b5d7c1" d="M48 333L53 340L58 333"/>
+  </g>
+  <g font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Arial, sans-serif">
+    <g transform="translate(0 7)">
+      <g transform="translate(53 75) scale(0.86)">
+        <path d="M0-35L30-17.5V17.5L0 35-30 17.5V-17.5Z" fill="#263f35" stroke="#f5c761" stroke-linejoin="round" stroke-width="2" />
+        <g stroke="#f5c761" stroke-width="2.25" stroke-linejoin="round" stroke-linecap="round" fill="none">
+          <path d="M-12-14h24v21h-11l-7 6v-6h-6zM-6-7h12M-6 0h7" />
+        </g>
+      </g>
+      <text y="36" font-weight="600" fill="#f5c761" font-size="13" letter-spacing="2" x="103">PLATFORM</text>
+      <text y="69" font-weight="600" fill="#fbfbfa" font-size="22" letter-spacing="-.6" x="103">17 tickets, 5 per shift</text>
+      <text font-size="18" fill="#c8d7d0">
+        <tspan x="103" y="96" font-size="17">Sends a webhook identifying</tspan>
+        <tspan x="103" y="119" font-size="17">the request and conversation.</tspan>
+      </text>
+    </g>
+    <g transform="translate(0 157)">
+      <g transform="translate(53 75) scale(0.86)">
+        <path d="M0-35L30-17.5V17.5L0 35-30 17.5V-17.5Z" fill="#f5c761" stroke="#f5c761" stroke-linejoin="round" stroke-width="2" />
+        <g stroke="#243c34" stroke-width="2.25" stroke-linejoin="round" stroke-linecap="round" fill="none">
+          <path d="M-14-7l14-7 14 7-14 7zM-14 0l14 7 14-7M-14 7l14 7 14-7" />
+        </g>
+      </g>
+      <text y="36" font-weight="600" fill="#f5c761" font-size="13" letter-spacing="2" x="103">KIRO WORKER</text>
+      <text y="69" font-weight="600" fill="#fbfbfa" font-size="22" letter-spacing="-.6" x="103">Shift planning</text>
+      <text font-size="18" fill="#c8d7d0">
+        <tspan x="103" y="96" font-size="17">Reads the request over MCP</tspan>
+        <tspan x="103" y="119" font-size="17">and runs the skill locally.</tspan>
+      </text>
+    </g>
+    <g transform="translate(0 307)">
+      <g transform="translate(53 75) scale(0.86)">
+        <path d="M0-35L30-17.5V17.5L0 35-30 17.5V-17.5Z" fill="#263f35" stroke="#b5d7c1" stroke-linejoin="round" stroke-width="2" />
+        <g stroke="#b5d7c1" stroke-width="2.25" stroke-linejoin="round" stroke-linecap="round" fill="none">
+          <path d="M-13 0l9 9 17-18" />
+        </g>
+      </g>
+      <text y="36" font-weight="600" fill="#b5d7c1" font-size="13" letter-spacing="2" x="103">REQUESTER</text>
+      <text y="69" font-weight="600" fill="#fbfbfa" font-size="22" letter-spacing="-.6" x="103">4 shifts, 3 unused slots</text>
+      <text font-size="18" fill="#c8d7d0">
+        <tspan x="103" y="96" font-size="17">Receives a reply linked to</tspan>
+        <tspan x="103" y="119" font-size="17">the original request.</tspan>
+      </text>
+    </g>
+  </g>
+</svg>
