@@ -31,7 +31,7 @@ def initialize(path, origin, agent):
             request_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, message_id INTEGER NOT NULL,
             state TEXT NOT NULL DEFAULT 'queued', answer TEXT, due REAL NOT NULL DEFAULT 0)""")
         # A crash during a model call can leave its outcome unknown.
-        db.execute("UPDATE wakes SET state='review' WHERE state='running'")
+        db.execute("UPDATE wakes SET state='interrupted',due=0 WHERE state='running'")
 
 
 def routing_ids(payload):
