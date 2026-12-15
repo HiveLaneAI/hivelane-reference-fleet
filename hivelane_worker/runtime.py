@@ -11,6 +11,10 @@ from contextlib import closing
 from .receiver import connect, initialize, receiver
 
 
+class ContextError(RuntimeError):
+    """Saved context cannot safely be used for this turn."""
+
+
 def history(client, item, agent_id):
     rows = []
     after = 0
@@ -24,25 +28,27 @@ def history(client, item, agent_id):
             rows.append({"role": role, "text": msg["text"]})
             if msg["id"] == item["id"]:
                 if role != "requester" or not msg["requires_response"]:
-                    raise RuntimeError(
+                    raise ContextError(
                         "Inbox and conversation disagree about the request"
                     )
                 if len(json.dumps(rows)) > 64000:
-                    raise RuntimeError(
+                    raise ContextError(
                         "Conversation exceeds the example's context limit"
                     )
                 return rows
         if len(page["messages"]) < 100:
             break
         after = page["next_after"]
-    raise RuntimeError("Request unavailable in conversation history")
+    raise ContextError("Request unavailable in conversation history")
 
 
 def process_wake(
     client, agent_id, db, state, turn, *, reply_routine=False, acknowledge_check=False
 ):
     event = db.execute(
-        "SELECT * FROM wakes WHERE state IN ('queued','answered') AND due<=? ORDER BY rowid LIMIT 1",
+        """SELECT * FROM wakes WHERE state IN
+            ('queued','answered','worker_error','interrupted','context_error')
+            AND due<=? ORDER BY rowid LIMIT 1""",
         (time.time(),),
     ).fetchone()
     if not event:
@@ -56,8 +62,21 @@ def process_wake(
                 (stage, answer, request),
             )
 
+    def failed(reason):
+        # Persist the reason before I/O. A retry can only report the outcome,
+        # never repeat a model turn whose effects may already have happened.
+        if not tracking:
+            update("review")
+            return
+        update(reason)
+        client.call(
+            "report_progress",
+            {"request_id": request, "status": "failed", "reason": reason},
+        )
+        update("review")
+
     try:
-        if event["state"] == "queued":
+        if event["state"] != "answered":
             mid = event["message_id"]
             items = client.call("inbox", {"after": mid - 1, "limit": 1})["messages"]
             if not items or (
@@ -80,7 +99,23 @@ def process_wake(
             if reply_routine and item["sender_id"] != "hivelane-connection-check":
                 update("rejected")
                 return True
-            context = history(client, item, agent_id)
+            if item.get("execution_status") == "failed":
+                update("review")
+                return True
+            tracking = "execution_status" in item
+            if event["state"] != "queued":
+                # An operator may already have replied while the receiver was offline.
+                failed(event["state"])
+                return True
+            try:
+                context = history(client, item, agent_id)
+            except ContextError:
+                failed("context_error")
+                return True
+            if tracking:
+                client.call(
+                    "report_progress", {"request_id": request, "status": "running"}
+                )
             update("running")
             try:
                 if (
@@ -91,7 +126,7 @@ def process_wake(
                 else:
                     answer = turn(context, state, request)
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-                update("review")
+                failed("worker_error")
                 print(
                     "A Worker turn requires operator review.",
                     file=sys.stderr,

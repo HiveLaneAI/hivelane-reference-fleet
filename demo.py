@@ -351,6 +351,21 @@ def run(directory, platform, indexer_url, indexer_version, rounds):
                     raise RuntimeError(
                         f"Unexpected linked reply for {label}: {reply['text']!r}"
                     )
+                events = buyer.call(f"/api/conversations/{thread}/deliveries")[
+                    "deliveries"
+                ]
+                receipt = next(
+                    row for row in events if row["message_id"] == question["id"]
+                )
+                if "execution_status" in receipt and (
+                    receipt["execution_status"] != "replied"
+                    or receipt["worker_started_at"] is None
+                    or receipt["worker_failed_at"] is not None
+                    or receipt["reply_message_id"] != reply["id"]
+                ):
+                    raise RuntimeError(
+                        "Worker receipt does not match the linked answer"
+                    )
                 print(
                     f"Round {r + 1} | {total} tickets at {capacity}/shift | {reply['text']}",
                     flush=True,

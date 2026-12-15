@@ -18,6 +18,8 @@ class Inbox:
         self.requests = []
         self.replies = []
         self.online = True
+        self.progress = []
+        self.fail_report = False
         self.message = {
             "id": 1,
             "request_id": "event",
@@ -25,11 +27,17 @@ class Inbox:
             "sender_id": "buyer",
             "text": "17 tickets at 5/shift",
             "requires_response": True,
-            "delivery_status": "pending",
+            "delivery_status": "accepted",
+            "execution_status": "unreported",
         }
 
     def call(self, path, body=None):
         self.requests.append(path)
+        if path == "report_progress":
+            self.progress.append(body)
+            if self.fail_report and body["status"] == "failed":
+                raise ConnectionError()
+            return {"execution_status": body["status"]}
         if path == "reply":
             if not self.online:
                 raise ConnectionError()
@@ -99,6 +107,10 @@ class WebhookWorker(unittest.TestCase):
                         process_wake(self.api, "worker", db, None, self.fail)
                     )
                     self.assertEqual(
+                        self.api.progress,
+                        [{"request_id": "event", "status": "running"}],
+                    )
+                    self.assertEqual(
                         self.api.replies,
                         [{"request_id": "event", "result": "4 shifts"}],
                     )
@@ -117,6 +129,80 @@ class WebhookWorker(unittest.TestCase):
             enqueue(self.path, self.event | {"request_id": "result"})
             process_wake(self.api, "worker", db, None, self.fail)
         self.assertEqual(self.api.replies, [])
+        self.assertEqual(self.api.progress, [])
+
+    def test_context_failure_reports_only_a_code_and_does_not_start_work(self):
+        enqueue(self.path, self.event)
+        self.api.message["text"] = "sensitive" * 9000
+        with closing(connect(self.path)) as db:
+            self.assertTrue(process_wake(self.api, "worker", db, None, self.fail))
+            self.assertFalse(process_wake(self.api, "worker", db, None, self.fail))
+        self.assertEqual(
+            self.api.progress,
+            [{"request_id": "event", "status": "failed", "reason": "context_error"}],
+        )
+
+    def test_worker_can_answer_when_platform_does_not_expose_progress(self):
+        del self.api.message["execution_status"]
+        enqueue(self.path, self.event)
+        with closing(connect(self.path)) as db:
+            process_wake(self.api, "worker", db, None, lambda *_: "answer")
+        self.assertEqual(self.api.progress, [])
+        self.assertEqual(
+            self.api.replies, [{"request_id": "event", "result": "answer"}]
+        )
+
+    def test_recovery_stops_reporting_when_an_operator_has_already_replied(self):
+        enqueue(self.path, self.event)
+        with closing(connect(self.path)) as db, db:
+            db.execute("UPDATE wakes SET state='interrupted'")
+            self.api.message.update(
+                delivery_status="replied", execution_status="replied"
+            )
+            self.assertTrue(process_wake(self.api, "worker", db, None, self.fail))
+            self.assertEqual(
+                db.execute("SELECT state FROM wakes").fetchone()[0], "done"
+            )
+        self.assertEqual(self.api.progress, [])
+
+    def test_failed_report_retries_only_the_status_after_restart(self):
+        enqueue(self.path, self.event)
+
+        def fail(*_):
+            self.assertEqual(
+                self.api.progress, [{"request_id": "event", "status": "running"}]
+            )
+            raise RuntimeError("private diagnostic")
+
+        self.api.fail_report = True
+        with closing(connect(self.path)) as db:
+            process_wake(self.api, "worker", db, None, fail)
+        initialize(self.path, self.api.base_url, "worker")
+        self.api.fail_report = False
+        with closing(connect(self.path)) as db, db:
+            db.execute("UPDATE wakes SET due=0")
+            self.assertTrue(process_wake(self.api, "worker", db, None, self.fail))
+            self.assertFalse(process_wake(self.api, "worker", db, None, self.fail))
+        self.assertEqual(
+            self.api.progress[1:],
+            [{"request_id": "event", "status": "failed", "reason": "worker_error"}] * 2,
+        )
+        self.assertFalse(self.api.replies)
+
+    def test_restart_reports_interruption_without_restarting_model(self):
+        enqueue(self.path, self.event)
+        with closing(connect(self.path)) as db, db:
+            db.execute("UPDATE wakes SET state='running'")
+        initialize(self.path, self.api.base_url, "worker")
+        with closing(connect(self.path)) as db:
+            self.assertTrue(process_wake(self.api, "worker", db, None, self.fail))
+            self.assertEqual(
+                db.execute("SELECT state FROM wakes").fetchone()[0], "review"
+            )
+        self.assertEqual(
+            self.api.progress,
+            [{"request_id": "event", "status": "failed", "reason": "interrupted"}],
+        )
 
     def test_uncertain_model_call_is_held_for_review_after_restart(self):
         enqueue(self.path, self.event)

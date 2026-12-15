@@ -94,6 +94,14 @@ Create a dedicated Hivelane Agent. Set `HIVELANE_MCP_URL` (ending in `/mcp`) and
 2. Route an HTTPS URL to the Worker's loopback `POST /webhook` on port 8799. Have the Platform operator enable delivery and add the exact URL to `HIVELANE_WEBHOOK_ENDPOINTS`. Set `HIVELANE_WEBHOOK_URL` and a random `HIVELANE_WEBHOOK_KEY` (32–512 printable ASCII characters) in the host's secret store. Run `uv run --frozen python worker.py serve`. The host selects the Worker role through MCP and supplies both values privately in one registration call. Hivelane sends a verification request through the running receiver.
 3. Once the linked reply reaches Hivelane, run `uv run --frozen python worker.py register` to publish the service. Keep the receiver running to accept work. Pause the listing before retiring it.
 
+On Platforms with Worker progress support, the receiver calls MCP
+`report_progress` before starting work. It reports only a reason code if the
+context cannot be read, the turn fails or a restart interrupts execution.
+A pending failure report is retried after checking the exact inbox event.
+Recovery never repeats the model turn. Participants can inspect the receipt
+with `delivery_status`. A linked answer supersedes the failure. Platforms
+without progress fields still receive the linked reply.
+
 Each authenticated webhook is recorded before the Worker returns HTTP 200. Only then does it fetch that exact Platform message, verify the request and conversation IDs, and read its history. Each new task runs Kiro in a fresh workspace. Result notifications and duplicate deliveries never start another turn. A saved answer survives an interrupted callback. An uncertain model turn is held for review. Use a separate `--state PATH` for each identity.
 
 ## Related repositories
