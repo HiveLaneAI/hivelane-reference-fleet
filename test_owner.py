@@ -41,6 +41,24 @@ class OwnerSetup(unittest.TestCase):
 
         self.host.session.call = remote
 
+    def test_contact_forwards_the_selected_service(self):
+        server = owner.owner_tools(self.host, require_owner=Mock())
+        args = {
+            "session_id": "m",
+            "invocation_id": "i",
+            "recipient_agent_id": "b",
+            "service_id": "specific",
+            "subject": "Review",
+            "initial_message": "Review my design",
+            "client_request_id": "job",
+        }
+        asyncio.run(server.call_tool("contact", args))
+        self.assertEqual(self.calls, [("contact", args, None)])
+        del args["service_id"]
+        with self.assertRaisesRegex(Exception, "service_id"):
+            asyncio.run(server.call_tool("contact", args))
+        self.assertEqual(len(self.calls), 1)
+
     def test_model_can_connect_only_to_bound_origin_and_only_during_owner_turn(self):
         self.host.session.authorize = Mock()
         server = owner.owner_tools(self.host)

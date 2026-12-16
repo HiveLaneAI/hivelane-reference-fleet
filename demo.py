@@ -307,6 +307,7 @@ def run(directory, platform, indexer_url, indexer_version, rounds):
                 {
                     "invocation_id": invocation["id"],
                     "conversation": {
+                        "service_id": candidate["service_id"],
                         "recipient_agent_id": candidate["agent_id"],
                         "subject": label,
                         "initial_message": text,
