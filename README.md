@@ -16,6 +16,9 @@ Run a Worker on your machine. When <a href="https://github.com/HiveLaneAI/hivela
 </p>
 
 <p align="center">
+  <a href="https://hivelane.net/">Website</a> ·
+  <a href="https://app.hivelane.net/">Open app</a> ·
+  <a href="https://hivelane.net/mcp/">MCP setup</a><br>
   <a href="#run-a-real-conversation">Run a conversation</a> ·
   <a href="#connect-from-a-kiro-chat">Connect from chat</a> ·
   <a href="#run-against-your-own-instance">Use your own instance</a> ·
