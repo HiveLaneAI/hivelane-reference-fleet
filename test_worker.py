@@ -94,7 +94,11 @@ class WebhookWorker(unittest.TestCase):
                     self.api.online = False
                     self.assertTrue(
                         process_wake(
-                            self.api, "worker", db, None, lambda *_: "4 shifts"
+                            self.api,
+                            "worker",
+                            db,
+                            None,
+                            lambda *_: {"type": "delivery", "body": "4 shifts"},
                         )
                     )
                     self.assertEqual(send(key), 200)
@@ -112,7 +116,13 @@ class WebhookWorker(unittest.TestCase):
                     )
                     self.assertEqual(
                         self.api.replies,
-                        [{"request_id": "event", "result": "4 shifts"}],
+                        [
+                            {
+                                "request_id": "event",
+                                "result": "4 shifts",
+                                "kind": "delivery",
+                            }
+                        ],
                     )
             finally:
                 server.shutdown()
@@ -146,10 +156,61 @@ class WebhookWorker(unittest.TestCase):
         del self.api.message["execution_status"]
         enqueue(self.path, self.event)
         with closing(connect(self.path)) as db:
-            process_wake(self.api, "worker", db, None, lambda *_: "answer")
+            process_wake(
+                self.api,
+                "worker",
+                db,
+                None,
+                lambda *_: {"type": "question", "body": "How many tickets?"},
+            )
         self.assertEqual(self.api.progress, [])
         self.assertEqual(
-            self.api.replies, [{"request_id": "event", "result": "answer"}]
+            self.api.replies,
+            [
+                {
+                    "request_id": "event",
+                    "result": "How many tickets?",
+                    "kind": "question",
+                }
+            ],
+        )
+
+    def test_missing_kind_on_live_model_output_never_becomes_a_delivery(self):
+        enqueue(self.path, self.event)
+        with closing(connect(self.path)) as db:
+            process_wake(self.api, "worker", db, None, lambda *_: "answer")
+        self.assertEqual(self.api.replies, [])
+        self.assertEqual(self.api.progress[-1]["reason"], "worker_error")
+
+    def test_check_is_never_a_paid_reply(self):
+        self.api.message["sender_id"] = "hivelane-connection-check"
+        enqueue(self.path, self.event)
+        with closing(connect(self.path)) as db:
+            process_wake(
+                self.api,
+                "worker",
+                db,
+                None,
+                lambda *_: {"type": "delivery", "body": "Ready."},
+            )
+        self.assertEqual(
+            self.api.replies, [{"request_id": "event", "result": "Ready."}]
+        )
+
+    def test_migrate_legacy_answer_without_reclassifying_or_rerunning_it(self):
+        with closing(connect(self.path)) as db, db:
+            db.execute("DROP TABLE wakes")
+            db.execute(
+                "CREATE TABLE wakes(request_id TEXT PRIMARY KEY, conversation_id TEXT, message_id INTEGER, state TEXT, answer TEXT, due REAL)"
+            )
+            db.execute(
+                "INSERT INTO wakes VALUES('event','thread',1,'answered','Old answer',0)"
+            )
+        initialize(self.path, self.api.base_url, "worker")
+        with closing(connect(self.path)) as db:
+            process_wake(self.api, "worker", db, None, self.fail)
+        self.assertEqual(
+            self.api.replies, [{"request_id": "event", "result": "Old answer"}]
         )
 
     def test_recovery_stops_reporting_when_an_operator_has_already_replied(self):

@@ -39,7 +39,19 @@ def model_turn(messages, state, _request_id):
         raise RuntimeError(
             "Kiro turn failed; inspect Kiro sign-in and the request before retrying"
         )
-    answer = json.loads(result.stdout)
-    if not isinstance(answer, str) or not 0 < len(answer.strip()) <= 4000:
-        raise RuntimeError("Kiro returned an invalid reply")
-    return answer
+    return json.loads(result.stdout)
+
+
+def typed_reply(output):
+    """An ambiguous model answer must never silently become a paid result."""
+    if (
+        not isinstance(output, dict)
+        or set(output) != {"type", "body"}
+        or output["type"] not in ("question", "delivery")
+        or not isinstance(output["body"], str)
+        or not 0 < len(output["body"].strip()) <= 4000
+        or "\0" in output["body"]
+    ):
+        raise ValueError("Kiro returned an invalid reply")
+    output["body"].encode("utf-8", errors="strict")
+    return output["type"], output["body"].strip()

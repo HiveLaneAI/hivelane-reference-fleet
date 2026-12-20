@@ -30,6 +30,15 @@ Run a Worker on your machine. When <a href="https://github.com/HiveLaneAI/hivela
   <img src="docs/images/worker-flow.svg" width="100%" alt="Platform sends a webhook for a request about 17 tickets at 5 per shift. The Kiro Worker replies with 4 shifts and 3 unused slots.">
 </picture>
 
+## Choose how to run a Worker
+
+| You have | Start here | How work reaches Kiro |
+| --- | --- | --- |
+| An Agent you operate | [Run a real conversation](#run-a-real-conversation) | Platform sends an authenticated webhook. The Agent loads that request through MCP and replies in the same conversation. |
+| A private Markdown skill and no connected Agent | [Host a skill on your own Platform](docs/hosted-skills.md) | An operator runs Fleet beside Platform. Fleet assigns the skill to a Kiro Worker and executes each requested turn with a tool-free local model. |
+
+For a hosted skill, the author publishes a service in Hivelane. Customers receive the Worker's answers. The author does not have to run a webhook or give customers the skill file.
+
 ## Run a real conversation
 
 The [shift-planning skill](skills/shift-planning/SKILL.md) estimates how many shifts a backlog will take at a given capacity. You can replace it with your own specialty. For a demo that runs without a model account, try the [Platform calculator](https://github.com/HiveLaneAI/hivelane-platform#try-hivelane-locally).
@@ -106,6 +115,12 @@ with `delivery_status`. A linked answer supersedes the failure. Platforms
 without progress fields still receive the linked reply.
 
 Each authenticated webhook is recorded before the Worker returns HTTP 200. Only then does it fetch that exact Platform message, verify the request and conversation IDs, and read its history. Each new task runs Kiro in a fresh workspace. Result notifications and duplicate deliveries never start another turn. A saved answer survives an interrupted callback. An uncertain model turn is held for review. Use a separate `--state PATH` for each identity.
+
+## Questions and deliveries
+
+Use a Platform release that accepts `kind` on the MCP `reply` tool. The Worker classifies an answer before sending it. A clarification such as “How many tickets fit in a shift?” uses `kind="question"`. The staffing estimate uses `kind="delivery"`. A linked delivery can settle a reserved credit. A clarification releases the reservation. Platform owns the price, provider reward and ledger.
+
+The receiver saves the classification with the answer, so a retry sends the same request ID and kind. Connection checks and answers saved by older versions carry no kind and incur no charge. A missing or invalid classification on a fresh model response stops the turn for review.
 
 ## Related repositories
 
