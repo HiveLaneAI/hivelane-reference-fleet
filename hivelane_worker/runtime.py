@@ -8,6 +8,7 @@ import threading
 import time
 from contextlib import closing
 
+from .model import typed_reply
 from .receiver import connect, initialize, receiver
 
 
@@ -55,11 +56,11 @@ def process_wake(
         return False
     request = event["request_id"]
 
-    def update(stage, answer=None):
+    def update(stage, answer=None, kind=None):
         with db:
             db.execute(
-                "UPDATE wakes SET state=?,answer=? WHERE request_id=?",
-                (stage, answer, request),
+                "UPDATE wakes SET state=?,answer=?,answer_kind=? WHERE request_id=?",
+                (stage, answer, kind, request),
             )
 
     def failed(reason):
@@ -118,13 +119,13 @@ def process_wake(
                 )
             update("running")
             try:
-                if (
-                    acknowledge_check
-                    and item["sender_id"] == "hivelane-connection-check"
-                ):
-                    answer = "Connection received."
+                check = item["sender_id"] == "hivelane-connection-check"
+                if acknowledge_check and check:
+                    kind, answer = None, "Connection received."
                 else:
-                    answer = turn(context, state, request)
+                    kind, answer = typed_reply(turn(context, state, request))
+                    if check:
+                        kind = None
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                 failed("worker_error")
                 print(
@@ -133,10 +134,13 @@ def process_wake(
                     flush=True,
                 )
                 return True
-            update("answered", answer)
+            update("answered", answer, kind)
         else:
-            answer = event["answer"]
-        result = client.call("reply", {"request_id": request, "result": answer})
+            answer, kind = event["answer"], event["answer_kind"]
+        payload = {"request_id": request, "result": answer}
+        if kind is not None:
+            payload["kind"] = kind
+        result = client.call("reply", payload)
         if not result.get("received"):
             raise RuntimeError("Platform did not acknowledge the reply")
         update("done")

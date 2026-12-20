@@ -29,7 +29,13 @@ def initialize(path, origin, agent):
             )
         db.execute("""CREATE TABLE IF NOT EXISTS wakes (
             request_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, message_id INTEGER NOT NULL,
-            state TEXT NOT NULL DEFAULT 'queued', answer TEXT, due REAL NOT NULL DEFAULT 0)""")
+            state TEXT NOT NULL DEFAULT 'queued', answer TEXT, due REAL NOT NULL DEFAULT 0,
+            answer_kind TEXT)""")
+        if "answer_kind" not in {
+            row["name"] for row in db.execute("PRAGMA table_info(wakes)")
+        }:
+            # Do not reinterpret saved replies as billable results.
+            db.execute("ALTER TABLE wakes ADD COLUMN answer_kind TEXT")
         # A crash during a model call can leave its outcome unknown.
         db.execute("UPDATE wakes SET state='interrupted',due=0 WHERE state='running'")
 

@@ -1,0 +1,237 @@
+"""Local Hosted Skill contract. The Kiro Crew integration replaces only HTTP inference."""
+
+import json
+import os
+import tempfile
+import threading
+import unittest
+from contextlib import contextmanager
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from hivelane_worker.hosted import Fleet, make_server, read_key, run_kiro
+
+KEY = "k" * 44
+SKILL = "Make a staffing estimate from the queue size and capacity per shift."
+SKILL_ID = str(uuid4())
+
+
+@contextmanager
+def running(server):
+    with server:
+        thread = threading.Thread(
+            target=server.serve_forever, args=(0.01,), daemon=True
+        )
+        thread.start()
+        try:
+            yield server.server_port
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def post(port, action, payload, key=KEY):
+    conn = HTTPConnection("127.0.0.1", port, timeout=12)
+    try:
+        conn.request(
+            "POST",
+            "/v1/hosted/" + action,
+            json.dumps(payload).encode(),
+            {"Authorization": "Bearer " + key, "Content-Type": "application/json"},
+        )
+        response = conn.getresponse()
+        return response.status, json.loads(response.read())
+    finally:
+        conn.close()
+
+
+def payload(worker):
+    return {
+        "skill_id": SKILL_ID,
+        "worker_id": worker,
+        "turn_id": str(uuid4()),
+        "skill": SKILL,
+        "history": [{"role": "buyer", "kind": None, "body": "I have 17 tickets."}],
+    }
+
+
+class HostedTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name)
+        self.execute = Mock(
+            return_value={"type": "question", "body": "How many fit in each shift?"}
+        )
+        self.fleet = Fleet(self.state, self.execute)
+        self.port = self.enterContext(running(make_server(0, KEY, self.fleet)))
+
+    def assign(self, skill=SKILL_ID):
+        status, data = post(self.port, "assign", {"skill_id": skill})
+        self.assertEqual(status, 200)
+        self.assertEqual(data["runtime"], "kiro")
+        self.assertRegex(data["worker_id"], r"^kiro-[0-9a-f-]{36}$")
+        return data["worker_id"]
+
+    def test_private_transport(self):
+        path = self.state / "bearer"
+        path.write_text(KEY)
+        path.chmod(0o644)
+        with self.assertRaises(ValueError):
+            read_key(path)
+        path.chmod(0o600)
+        self.assertEqual(read_key(path), KEY)
+        for route in ("turn", "assign"):
+            self.assertEqual(
+                post(self.port, route, {"skill": SKILL}, "invalid")[0], 401
+            )
+        for data in ({"skill_id": SKILL_ID, "skill": SKILL}, {"skill_id": "../danger"}):
+            self.assertEqual(post(self.port, "assign", data)[0], 400)
+        self.execute.assert_not_called()
+
+    def test_assignment_is_durable_and_replies_are_bound(self):
+        worker = self.assign()
+        self.assertEqual(worker, self.assign())
+        other = self.assign(str(uuid4()))
+        self.assertNotEqual(worker, other)
+        self.execute.assert_not_called()
+        data = payload(worker)
+        self.assertEqual(post(self.port, "turn", data | {"worker_id": other})[0], 409)
+        result = post(self.port, "turn", data)
+        self.assertEqual(
+            result, (200, {"worker_id": worker, **self.execute.return_value})
+        )
+        self.assertEqual(post(self.port, "turn", data), result)
+        self.assertEqual(post(self.port, "turn", data | {"skill": "other"})[0], 409)
+        self.execute.assert_called_once()
+        restarted = Fleet(self.state, self.execute)
+        with running(make_server(0, KEY, restarted)) as port:
+            self.assertEqual(
+                post(port, "assign", {"skill_id": SKILL_ID})[1]["worker_id"], worker
+            )
+            self.assertEqual(post(port, "turn", data)[0], 409)
+        for path in self.state.iterdir():
+            self.assertNotIn(SKILL.encode(), path.read_bytes())
+            self.assertNotIn(b"17 tickets", path.read_bytes())
+            self.assertNotIn(b"How many fit", path.read_bytes())
+
+    def test_turn_limits_and_fail_closed(self):
+        worker = self.assign()
+        data = payload(worker)
+        for invalid in (
+            {"skill": "a" * 262145},
+            {"turn_id": "not-a-uuid"},
+            {"history": []},
+            {"history": [{"role": "worker", "body": "x", "kind": "delivery"}]},
+            {"history": [{"role": "buyer", "body": "x", "kind": "delivery"}]},
+            {"other": "x"},
+        ):
+            self.assertEqual(post(self.port, "turn", data | invalid)[0], 400)
+        self.execute.assert_not_called()
+        self.execute.side_effect = RuntimeError(SKILL)
+        failure = post(self.port, "turn", data)
+        self.assertEqual(failure[0], 502)
+        self.assertNotIn(SKILL, str(failure))
+        self.assertEqual(post(self.port, "turn", data)[0], 409)
+        self.execute.assert_called_once()
+        self.execute.side_effect = None
+        for output in (
+            {"type": "invalid", "body": "no"},
+            {"type": "delivery", "body": SKILL},
+            {"type": "question", "body": " "},
+            {"type": "delivery", "body": "x", "extra": 1},
+        ):
+            self.execute.return_value = output
+            self.assertEqual(post(self.port, "turn", payload(worker))[0], 502)
+
+    def test_busy_requests_do_not_reserve_a_turn_and_expired_replies_do_not_rerun(self):
+        worker = self.assign()
+        data = payload(worker)
+        with self.fleet.lock:
+            self.assertEqual(post(self.port, "turn", data)[0], 503)
+            self.assertEqual(self.assign(), worker)
+            self.execute.assert_not_called()
+        self.assertEqual(post(self.port, "turn", data)[0], 200)
+        with patch("hivelane_worker.hosted.time.monotonic", return_value=float("inf")):
+            self.fleet.expire()
+        self.assertEqual(self.fleet.recent, {})
+        self.assertEqual(post(self.port, "turn", data)[0], 409)
+        self.execute.assert_called_once()
+
+    def test_kiro_crew_subprocess_and_follow_up_over_local_model_transport(self):
+        requests = []
+        answers = [
+            {"type": "question", "body": "What is the per-shift capacity?"},
+            {"type": "delivery", "body": "4 shifts and 3 unused slots."},
+        ]
+
+        class Model(BaseHTTPRequestHandler):
+            def do_POST(handler):
+                body = json.loads(
+                    handler.rfile.read(int(handler.headers["Content-Length"]))
+                )
+                requests.append(
+                    (handler.path, handler.headers.get("Authorization"), body)
+                )
+                turn = len(requests)
+                response = {
+                    "choices": [
+                        {
+                            "finish_reason": "length" if turn == 3 else "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": json.dumps(answers[min(1, turn - 1)]),
+                            },
+                        }
+                    ]
+                }
+                if turn == 4:
+                    response["choices"][0]["message"]["tool_calls"] = [
+                        {"name": "forbidden"}
+                    ]
+                content = json.dumps(response).encode()
+                handler.send_response(200)
+                handler.send_header("Content-Length", str(len(content)))
+                handler.end_headers()
+                handler.wfile.write(content)
+
+            def log_message(self, *_):
+                pass
+
+        with running(ThreadingHTTPServer(("127.0.0.1", 0), Model)) as port:
+            self.execute.side_effect = lambda data: run_kiro(data, self.state, port)
+            worker = self.assign()
+            data = payload(worker)
+            first = post(self.port, "turn", data)
+            self.assertEqual(first, (200, {"worker_id": worker, **answers[0]}))
+            data["turn_id"] = str(uuid4())
+            data["history"].extend(
+                [
+                    {"role": "worker", "body": first[1]["body"], "kind": "question"},
+                    {"role": "buyer", "body": "5 per shift.", "kind": None},
+                ]
+            )
+            self.assertEqual(
+                post(self.port, "turn", data),
+                (200, {"worker_id": worker, **answers[1]}),
+            )
+            for _ in range(2):
+                self.assertEqual(post(self.port, "turn", payload(worker)), (502, {}))
+        self.assertEqual(len(requests), 4)
+        endpoint, auth, request = requests[1]
+        self.assertEqual(endpoint, "/v1/chat/completions")
+        self.assertIsNone(auth)
+        self.assertNotIn("tools", request)
+        self.assertNotIn(KEY, str(request))
+        self.assertNotIn(SKILL_ID, str(request))
+        self.assertEqual(
+            [m["role"] for m in request["messages"]],
+            ["system", "user", "assistant", "user"],
+        )
+        self.assertEqual(json.loads(request["messages"][2]["content"]), answers[0])
+        self.assertFalse(
+            any(name.startswith("worker-") for name in os.listdir(self.state))
+        )
