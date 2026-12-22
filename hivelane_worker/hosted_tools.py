@@ -35,6 +35,23 @@ def generated_source(source):
     return source
 
 
+def exact_integer(task, source, stdout):
+    """Bind a literal integer calculation to its sandbox result for a numeric-only reply."""
+    result = stdout.strip()
+    if not re.fullmatch(r"-?[0-9]+", result):
+        return None
+    expression = source.strip().replace(" ", "")
+    if expression.startswith("print(") and expression.endswith(")"):
+        expression = expression[6:-1]
+    if not re.fullmatch(r"[0-9]+(?:[-+*%][0-9]+)+", expression):
+        return None
+    if expression not in task.replace(" ", "") or re.findall(
+        r"[0-9]+", task
+    ) != re.findall(r"[0-9]+", expression):
+        return None
+    return result
+
+
 def action(name, **fields):
     return {
         "type": "object",

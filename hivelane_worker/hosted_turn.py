@@ -4,6 +4,7 @@ import asyncio
 import http.client
 import json
 import logging
+import re
 import stat
 import sys
 from pathlib import Path
@@ -16,7 +17,12 @@ from kiro_crew.providers.base import (
     LLMProvider,
 )
 
-from hivelane_worker.hosted_tools import MAX_STEPS, SkillTools, generated_source
+from hivelane_worker.hosted_tools import (
+    MAX_STEPS,
+    SkillTools,
+    exact_integer,
+    generated_source,
+)
 from hivelane_worker.skill_files import unique, unpack
 
 SYSTEM = (
@@ -140,6 +146,7 @@ class LocalModel(LLMProvider):
         self.messages.append({"role": "user", "content": message})
         if not self.tools:
             return self.completion(SCHEMA)
+        integer = None
         for step in range(MAX_STEPS + 1):
             schema = self.tools.schema(SCHEMA) if step < MAX_STEPS else SCHEMA
             text = self.completion(schema)
@@ -152,6 +159,15 @@ class LocalModel(LLMProvider):
                 "delivery",
                 "question",
             ):
+                # A model can miscopy a computed number. Keep its choice of a plain
+                # numeric delivery, but use the interpreter's exact digits.
+                if (
+                    integer is not None
+                    and choice["type"] == "delivery"
+                    and isinstance(choice.get("body"), str)
+                    and re.fullmatch(r"-?[0-9]+(?:,[0-9]{3})*", choice["body"].strip())
+                ):
+                    return json.dumps({**choice, "body": integer})
                 return text
             if (
                 isinstance(choice, dict)
@@ -163,6 +179,11 @@ class LocalModel(LLMProvider):
                     choice["source"] = source
                     text = json.dumps(choice, ensure_ascii=False)
             result = self.tools.invoke(choice)
+            integer = (
+                exact_integer(message, choice["source"], result["stdout"])
+                if step == 0 and choice["type"] == "python"
+                else None
+            )
             self.steps.append(choice["type"])
             if choice["type"] == "read":
                 message_hint = (

@@ -11,7 +11,13 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 from hivelane_worker.hosted import Fleet, run_kiro
-from hivelane_worker.hosted_tools import MAX_STEPS, PAGE, SkillTools, generated_source
+from hivelane_worker.hosted_tools import (
+    MAX_STEPS,
+    PAGE,
+    SkillTools,
+    exact_integer,
+    generated_source,
+)
 from test_hosted import SKILL_ID, payload, running
 from test_sandbox_socket import standalone
 
@@ -206,7 +212,7 @@ class SkillRuntimeTests(unittest.TestCase):
 
     @unittest.skipUnless(os.getenv("HIVELANE_TEST_PYTHON_IMAGE"), "requires Docker")
     def test_real_crew_script_and_generated_python_via_socket(self):
-        with standalone(self, count=3) as path:
+        with standalone(self, count=4) as path:
             self.check_python_tools(socket_path=path)
             self.data["turn_id"] = str(uuid4())
             status, _ = self.infer(
@@ -219,6 +225,19 @@ class SkillRuntimeTests(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertIn("517275", self.prompts[1])
             self.assertNotIn("521,675", self.prompts[1])
+            self.data["turn_id"] = str(uuid4())
+            self.data["history"][-1]["body"] = (
+                "Compute the exact value of 764 * 626 + 199 in digits."
+            )
+            status, reply = self.infer(
+                [
+                    {"type": "python", "source": "764 * 626 + 199 = 479,494"},
+                    {"type": "delivery", "body": "318563"},
+                ],
+                socket_path=path,
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(reply["body"], "478463")
         self.assertNotIn(path, str(self.prompts))
 
     def check_python_tools(self, **executor):
@@ -256,6 +275,19 @@ class SkillRuntimeTests(unittest.TestCase):
             {},
         ):
             self.assertEqual(generated_source(source), source)
+
+    def test_integer_result_binding_excludes_other_programs_and_inputs(self):
+        self.assertEqual(exact_integer("Compute 9 - 13", "print(9-13)", "-4\n"), "-4")
+        for task, program, output in (
+            ("9-13", "print(9-13)", "4\n5"),
+            ("9-13", "print(9-13)", "total -4"),
+            ("9-13", "print(9-13)", "-4.0"),
+            ("9-13", "print(9-13)\nprint(8)", "-4"),
+            ("9-13", "print(9+13)", "22"),
+            ("19-13", "print(9-13)", "-4"),
+            ("9-13+4", "9-13", "-4"),
+        ):
+            self.assertIsNone(exact_integer(task, program, output))
 
     def test_named_single_source_requires_read_before_delivery(self):
         self.data["skill"] = f"Use {REF} to answer the question."
