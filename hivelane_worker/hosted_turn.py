@@ -4,7 +4,9 @@ import asyncio
 import http.client
 import json
 import logging
+import stat
 import sys
+from pathlib import Path
 
 from kiro_crew.llm_helpers import ToolApprovalPolicy, stream_and_collect
 from kiro_crew.providers.base import (
@@ -47,7 +49,20 @@ class LocalModel(LLMProvider):
     def __init__(self, port, skill, history, tools=None):
         self.port = port
         self.tools = tools
-        system = tools.system() if tools else SYSTEM + skill
+        self.steps = []
+        system = SYSTEM + skill
+        if tools and tools.files:
+            system = tools.system()
+        elif tools:
+            # Preserve the established instructions for plain Markdown turns.
+            system = (
+                SYSTEM.replace(
+                    "You have no tools or external access.",
+                    'For calculations you may instead return type "python" and a "source" field '
+                    "with a Python program that prints the result. No files or external access.",
+                )
+                + skill
+            )
         self.messages = [{"role": "system", "content": system}]
         for row in history:
             if row["role"] == "buyer":
@@ -129,12 +144,24 @@ class LocalModel(LLMProvider):
             schema = self.tools.schema(SCHEMA) if step < MAX_STEPS else SCHEMA
             text = self.completion(schema)
             choice = json.loads(text, object_pairs_hook=unique)
+            if self.tools.needs_reference() and (
+                not isinstance(choice, dict) or choice.get("type") != "read"
+            ):
+                raise ValueError("Missing required reference")
             if isinstance(choice, dict) and choice.get("type") in (
                 "delivery",
                 "question",
             ):
                 return text
             result = self.tools.invoke(choice)
+            self.steps.append(choice["type"])
+            if choice["type"] == "read":
+                message_hint = (
+                    "\nUse only relevant facts from the reference. Write your own concise "
+                    "reply for the customer. Do not repeat instructions, examples or task wording."
+                )
+            else:
+                message_hint = ""
             self.messages.extend(
                 [
                     {"role": "assistant", "content": text},
@@ -144,6 +171,7 @@ class LocalModel(LLMProvider):
                         + json.dumps(result, ensure_ascii=False)
                         + "\nOriginal task: "
                         + message
+                        + message_hint
                         + '\nIf this result answers it, respond now with {"type":"delivery","body":"your answer"}. Do not repeat the tool or perform an unrelated task.',
                     },
                 ]
@@ -159,9 +187,32 @@ class LocalModel(LLMProvider):
         yield LLMEvent(kind=EVENT_COMPLETE, stop_reason="end_turn")
 
 
-async def answer(request, port, image=None):
+def selected_for_trace(socket_path, skill_id):
+    """A root-only operator control on the read-only socket mount, never a task option."""
+    if not socket_path:
+        return False
+    selected = Path(socket_path).with_name("trace-skill")
+    try:
+        info = selected.lstat()
+        return (
+            info.st_uid == 0
+            and stat.S_ISREG(info.st_mode)
+            and not info.st_mode & 0o022
+            and info.st_size <= 37
+            and selected.read_text(encoding="ascii").strip() == skill_id
+        )
+    except (OSError, UnicodeError):
+        return False
+
+
+async def answer(request, port, image=None, socket_path=None):
+    image = image or None
     files = unpack(request)
-    tools = SkillTools(request["skill"], files, image) if files or image else None
+    tools = (
+        SkillTools(request["skill"], files, image, socket_path)
+        if files or image or socket_path
+        else None
+    )
     provider = LocalModel(port, request["skill"], request["history"][:-1], tools)
     complete = []
     try:
@@ -185,7 +236,18 @@ async def answer(request, port, image=None):
             or complete[0].synthetic_completion
         ):
             raise ValueError("Unconfirmed completion")
-        return result
+        reply = json.loads(result, object_pairs_hook=unique)
+        if not isinstance(reply, dict) or set(reply) != {"type", "body"}:
+            raise ValueError("Unexpected model response")
+        if reply["body"] in (
+            "answer to the user",
+            "ask for essential missing information",
+            "your answer",
+        ):
+            raise ValueError("Unfilled answer template")
+        if selected_for_trace(socket_path, request["skill_id"]):
+            reply["_trace"] = provider.steps
+        return json.dumps(reply, ensure_ascii=False)
     finally:
         await provider.shutdown()
 

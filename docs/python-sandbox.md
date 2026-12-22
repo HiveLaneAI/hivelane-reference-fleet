@@ -16,12 +16,70 @@ before use. Resolve its immutable local ID for the check.
 
 ```sh
 image_id=$(docker image inspect --format '{{.Id}}' python:3.12-slim)
-test -n "$image_id" && HIVELANE_TEST_PYTHON_IMAGE="$image_id" python -m unittest -v test_sandbox
+test -n "$image_id" && HIVELANE_TEST_PYTHON_IMAGE="$image_id" python -m unittest -v test_sandbox test_sandbox_socket
 ```
 
 The test variable enables real container tests only. The executor accepts a
 full `sha256:` image ID, uses `--pull=never` and fails closed if Docker or the
-image is unavailable. There is no host Python fallback.
+image is unavailable. There is no host Python fallback. Run the socket suite as
+a non-root user. It starts a process for each accepted connection and tests
+real Docker jobs without installing a system service.
+
+## Standalone Unix socket
+
+Use `--sandbox-socket /run/hivelane-python/execute.sock` on the
+[Fleet command](hosted-skills.md#start-the-local-services) when Kiro runs
+without Docker access. Fleet probes the same socket at startup. The host runs
+the standalone standard-library file `hivelane_worker/sandbox.py` from the same
+revision as Fleet. Give a dedicated non-root executor account access to the
+isolated engine and a clean Docker configuration. Only this account needs
+the Docker CLI.
+
+Configure a host listener for an `AF_UNIX` stream, with one process per
+connection. For example, use a systemd socket with
+`ListenStream=/run/hivelane-python/execute.sock`, `Accept=yes`,
+`SocketMode=0600` and `SocketUser=10001` if Fleet's host UID is 10001.
+Use the actual mapped UID. Keep the directory root-controlled and mount it
+read-only into Fleet. Anyone who can connect can request a job. Limit
+concurrent connections and restrict access to that Fleet instance.
+
+The matching service template uses `StandardInput=socket` and
+`StandardOutput=socket`. Supply a fixed `DOCKER_HOST=unix:///path/to/engine.sock`
+and a verified full image ID in the service configuration. The following shows
+the process invocation with placeholders for operator-controlled values.
+
+```sh
+/usr/bin/python3 -IB /opt/hivelane/hivelane_worker/sandbox.py --serve-once "$image_id"
+```
+
+### Wire format
+
+Each side sends one frame and shuts down its write half. A frame starts with
+an unsigned four-byte big-endian byte count followed by exactly that many
+bytes. The reader requires EOF. There is one request per connection and no
+HTTP, retry or second endpoint.
+
+1. Fleet validates the program and files, then sends a nonempty UTF-8 JSON
+   array `[filename, files, stdin]` of at most 4 MiB. The files object maps
+   relative paths to standard Base64 text and includes the program.
+2. The host checks framing and sends the opaque bytes to the fixed container
+   on stdin. The container unpacks the package. Request contents never become
+   host paths, engine options, environment variables or host command arguments.
+3. Success returns up to 8 KiB of UTF-8 stdout in one frame. The executor closes
+   without a success frame on failure. Missing, truncated, oversized and extra
+   data fail the call. The request read and frame writes each have a three-second
+   deadline. The client allows eighteen seconds for a response, including
+   container execution and cleanup.
+
+### Optional tool trace
+
+Tracing is off by default. For a single test skill, an operator can place
+its canonical UUID in a regular file named `trace-skill` beside the socket.
+The file must be owned by root, readable by Fleet, at most 37 bytes, and
+writable only by root. Fleet emits one JSON record to stderr for a matching
+completed turn, containing only `turn_id`, `skill_id` and the ordered `steps`
+(`read`, `script`, `python`). Protect these identifiers and remove the file
+after verification. Model-supplied trace fields fail the turn.
 
 ## Invocation contract
 

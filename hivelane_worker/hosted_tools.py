@@ -32,13 +32,15 @@ def action(name, **fields):
 class SkillTools:
     """The model can name a manifest entry. It cannot supply a host path or image."""
 
-    def __init__(self, skill, files, image):
+    def __init__(self, skill, files, image, socket_path=None):
         self.files = files
         self.skill = skill
         self.image = image
+        self.socket_path = socket_path
+        self.python_enabled = bool(image or socket_path)
         self.readable = references(files)
         self.scripts = sorted(name for name in files if is_script(name))
-        if self.scripts and not image:
+        if self.scripts and not self.python_enabled:
             raise ValueError("Script support is disabled")
         self.tried = set()
         self.deadline = time.monotonic() + 64
@@ -47,10 +49,16 @@ class SkillTools:
         text = TOOLS
         if self.readable:
             text += '- {"type":"read","path":"<reference>"} to read one reference. For longer files use the next offset supplied.\n'
-        if self.image:
+        if self.python_enabled:
             if self.scripts:
                 text += '- Use {"type":"script","path":"<script>","stdin":""} only for a task requiring a bundled script. Only scripts have access to packaged files.\n'
             text += '- For arithmetic without files, return type "python" and source containing your Python code. Print your answer. Include your imports. Standard library only, no package files.\n'
+
+        if self.readable and not self.scripts:
+            text += (
+                "If the private skill directs you to use a reference, first return type "
+                '"read" with its exact path. Never guess its contents.\n'
+            )
 
         return (
             text
@@ -60,13 +68,25 @@ class SkillTools:
             + self.skill
         )
 
+    def needs_reference(self):
+        return (
+            not self.tried
+            and not self.scripts
+            and len(self.readable) == 1
+            and self.readable[0] in self.skill
+        )
+
     def schema(self, reply):
         options = []
         if self.readable:
             read = action("read", path={"type": "string", "enum": self.readable})
             read["properties"]["offset"] = {"type": "integer", "minimum": 0}
             options.append(read)
-        if self.image:
+            # A single-source reference skill must not deliver invented facts
+            # before reading its named source.
+            if self.needs_reference():
+                return action("read", path={"type": "string", "enum": self.readable})
+        if self.python_enabled:
             if self.scripts:
                 options.append(
                     action(
@@ -103,7 +123,7 @@ class SkillTools:
             if len(text) > offset + PAGE:
                 result["next_offset"] = offset + PAGE
             return result
-        if not self.image:
+        if not self.python_enabled:
             raise ValueError("Python is disabled")
         if (
             kind == "script"
@@ -113,6 +133,7 @@ class SkillTools:
         ):
             output = sandbox.execute(
                 self.image,
+                socket_path=self.socket_path,
                 filename=path,
                 source=self.files[path].decode(),
                 stdin=request["stdin"],
@@ -123,7 +144,9 @@ class SkillTools:
             and set(request) == {"type", "source"}
             and isinstance(request["source"], str)
         ):
-            output = sandbox.execute(self.image, source=request["source"])
+            output = sandbox.execute(
+                self.image, source=request["source"], socket_path=self.socket_path
+            )
         else:
             raise ValueError("Invalid tool")
         if not output.strip() or "\0" in output:

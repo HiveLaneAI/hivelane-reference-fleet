@@ -21,7 +21,7 @@ A ZIP contains one `SKILL.md` at its root or under one wrapping folder. For exam
 
 For an approved turn, the trusted Fleet receives the complete package. The initial model prompt includes the instructions, file names and this task's messages. The local provider accepts up to four structured actions before a final question or delivery.
 
-* `read` selects a text document by its exact relative path. A page contains up to 3,072 characters. Use the returned `next_offset` to request the next page. Model context and turn limits still apply.
+* `read` selects a text document by its exact relative path. A page contains up to 3,072 characters. Use the returned `next_offset` to request the next page. Model context and turn limits still apply. If a Skill names its only text reference and has no scripts, the first action must read that source before replying.
 * `script` names an existing Python file under `scripts/` and supplies text on stdin. A new container gets a private, disposable copy of the directory, including references, assets and sibling modules.
 * `python` runs code written by the model in an empty workspace with no package files. Only the generated program is placed there. The model can include facts it already knows in that program.
 
@@ -65,16 +65,17 @@ Keep other inference routes disabled. Fleet uses Kiro Crew's `stream_and_collect
 
 ## Enable Python on a dedicated local engine
 
-Python is off by default. Review the [sandbox controls and limits](python-sandbox.md) and use a dedicated Docker VM. Never give a generated program or a packaged script a Docker socket, host mounts or credentials. The trusted Fleet process has control of the selected engine. Set `DOCKER_HOST` to its absolute Unix socket and unset `DOCKER_CONTEXT`. On Linux the default is `unix:///var/run/docker.sock`.
+Python is off by default. Review the [sandbox controls and limits](python-sandbox.md) and use a dedicated Docker VM. Never give a generated program or a packaged script a Docker socket, host mounts or credentials. Choose one of two launch options.
 
-After loading and verifying a Python 3.12 slim image, resolve its ID and add `--sandbox-image "$image_id"` to the Fleet command above.
+* Add `--sandbox-socket /run/hivelane-python/execute.sock` to use a [single-job Unix socket](python-sandbox.md#standalone-unix-socket). The host executor owns the Docker endpoint and image. Fleet and Kiro need only the executor socket. Keep the Docker CLI, daemon socket and configuration outside their environment.
+* Add `--sandbox-image "$image_id"` to let the trusted Fleet process and its Kiro turns control the dedicated engine directly. Set `DOCKER_HOST` to its absolute Unix socket and unset `DOCKER_CONTEXT`. On Linux the default is `unix:///var/run/docker.sock`. After loading and verifying a Python 3.12 slim image, resolve its ID on this engine.
 
 ```sh
 image_id=$(docker image inspect --format '{{.Id}}' python:3.12-slim)
 test -n "$image_id"
 ```
 
-Fleet runs a container self-test before listening. A broken sandbox configuration stops startup. A Fleet without Python can still accept references. Script uploads require successful capability negotiation.
+Both options run a container self-test through the configured executor before Fleet starts listening. A failed probe stops startup. A Fleet without Python can still accept references. Script uploads require successful capability negotiation.
 
 ## Wire contract
 

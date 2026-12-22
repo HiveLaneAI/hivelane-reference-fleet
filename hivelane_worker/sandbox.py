@@ -5,13 +5,17 @@ import json
 import os
 import re
 import selectors
+import socket
 import subprocess
+import sys
 import time
 import unicodedata
 from uuid import uuid4
 
 MAX_OUTPUT = 8192
+MAX_PAYLOAD = 4 * 1024 * 1024
 TIMEOUT = 12
+SOCKET_TIMEOUT = 3
 
 
 class SandboxError(RuntimeError):
@@ -196,9 +200,108 @@ def _exchange(proc, payload):
     return output.decode("utf-8")
 
 
+def _run(image, payload):
+    if not isinstance(image, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", image):
+        raise ValueError
+    name = "hivelane-python-" + uuid4().hex
+    env = _docker_env()
+    with subprocess.Popen(
+        _command(image, name),
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        bufsize=0,
+    ) as proc:
+        try:
+            return _exchange(proc, payload)
+        except BaseException:
+            # The CLI may already have exited while its container is alive.
+            proc.kill()
+            subprocess.run(
+                ["docker", "rm", "--force", name],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+            raise
+
+
+def _send_frame(peer, data):
+    peer.settimeout(SOCKET_TIMEOUT)
+    peer.sendall(len(data).to_bytes(4, "big") + data)
+    peer.shutdown(socket.SHUT_WR)
+
+
+def _receive_frame(peer, limit, timeout):
+    # One length-prefixed frame followed by EOF. Bound the entire read, even
+    # if a peer sends individual bytes or never finishes its half-close.
+    deadline = time.monotonic() + timeout
+
+    def receive(size):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        peer.settimeout(remaining)
+        return peer.recv(size)
+
+    def read_exact(size):
+        data = bytearray()
+        while len(data) < size:
+            chunk = receive(min(65536, size - len(data)))
+            if not chunk:
+                raise ValueError
+            data.extend(chunk)
+        return data
+
+    size = int.from_bytes(read_exact(4), "big")
+    if size > limit:
+        raise ValueError
+    data = read_exact(size)
+    if receive(1):
+        raise ValueError
+    return data
+
+
+def _via_socket(path, payload):
+    if (
+        not isinstance(path, str)
+        or not path.startswith("/")
+        or "\0" in path
+        or len(payload) > MAX_PAYLOAD
+    ):
+        raise ValueError
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        peer.settimeout(SOCKET_TIMEOUT)
+        peer.connect(path)
+        _send_frame(peer, payload)
+        result = _receive_frame(peer, MAX_OUTPUT, TIMEOUT + 2 * SOCKET_TIMEOUT)
+        return result.decode("utf-8")
+
+
+def _serve_once(peer, image):
+    if (
+        peer.family != socket.AF_UNIX
+        or peer.type != socket.SOCK_STREAM
+        or os.geteuid() == 0
+        or "DOCKER_HOST" not in os.environ
+    ):
+        raise ValueError
+    payload = _receive_frame(peer, MAX_PAYLOAD, SOCKET_TIMEOUT)
+    if not payload:
+        raise ValueError
+    # Treat the entire request as opaque stdin. Only the container unpacks it.
+    output = _run(image, payload)
+    _send_frame(peer, output.encode("utf-8"))
+
+
 def execute(
-    image: str,
+    image: str | None,
     *,
+    socket_path: str | None = None,
     source: str,
     stdin: str = "",
     files: dict[str, bytes] | None = None,
@@ -206,35 +309,23 @@ def execute(
 ) -> str:
     """Run a generated program or an explicit package script with its own files."""
     try:
-        if not isinstance(image, str) or not re.fullmatch(
-            r"sha256:[a-f0-9]{64}", image
-        ):
+        if (image is None) == (socket_path is None):
             raise ValueError
         payload = _payload(source, stdin, {} if files is None else files, filename)
-        name = "hivelane-python-" + uuid4().hex
-        env = _docker_env()
-        with subprocess.Popen(
-            _command(image, name),
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            bufsize=0,
-        ) as proc:
-            try:
-                return _exchange(proc, payload)
-            except BaseException:
-                # The CLI may already have exited while its container is alive.
-                proc.kill()
-                subprocess.run(
-                    ["docker", "rm", "--force", name],
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=3,
-                    check=False,
-                )
-                raise
+        if socket_path is not None:
+            return _via_socket(socket_path, payload)
+        return _run(image, payload)
     except (OSError, ValueError, subprocess.SubprocessError):
         raise SandboxError("Python execution failed or exceeded its limits.") from None
+
+
+if __name__ == "__main__":
+    try:
+        _, mode, image = sys.argv
+        if mode != "--serve-once":
+            raise ValueError
+        # systemd Accept=yes supplies one full-duplex connection on stdin.
+        with socket.socket(fileno=0) as peer:
+            _serve_once(peer, image)
+    except Exception:  # noqa: BLE001 -- close without exposing any job diagnostics
+        sys.exit(1)

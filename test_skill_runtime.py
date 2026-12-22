@@ -13,6 +13,7 @@ from uuid import uuid4
 from hivelane_worker.hosted import Fleet, run_kiro
 from hivelane_worker.hosted_tools import MAX_STEPS, PAGE, SkillTools
 from test_hosted import SKILL_ID, payload, running
+from test_sandbox_socket import standalone
 
 
 def encode(value):
@@ -107,7 +108,7 @@ class SkillRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(self.execute.call_count, 3)
 
-    def infer(self, answers, image=None, files=BUNDLE):
+    def infer(self, answers, image=None, files=BUNDLE, socket_path=None):
         self.prompts = []
 
         def respond(handler):
@@ -136,7 +137,7 @@ class SkillRuntimeTests(unittest.TestCase):
 
         with running(ThreadingHTTPServer(("127.0.0.1", 0), Model)) as port:
             self.execute.side_effect = lambda data: run_kiro(
-                data, self.state, port, image
+                data, self.state, port, image, socket_path
             )
             return self.fleet.dispatch("turn", self.data | {"files": files})
 
@@ -201,6 +202,15 @@ class SkillRuntimeTests(unittest.TestCase):
 
     @unittest.skipUnless(os.getenv("HIVELANE_TEST_PYTHON_IMAGE"), "requires Docker")
     def test_real_crew_script_and_generated_python(self):
+        self.check_python_tools(image=os.environ["HIVELANE_TEST_PYTHON_IMAGE"])
+
+    @unittest.skipUnless(os.getenv("HIVELANE_TEST_PYTHON_IMAGE"), "requires Docker")
+    def test_real_crew_script_and_generated_python_via_socket(self):
+        with standalone(self, count=2) as path:
+            self.check_python_tools(socket_path=path)
+        self.assertNotIn(path, str(self.prompts))
+
+    def check_python_tools(self, **executor):
         status, reply = self.infer(
             [
                 {"type": "script", "path": SCRIPT, "stdin": ""},
@@ -210,10 +220,46 @@ class SkillRuntimeTests(unittest.TestCase):
                 },
                 {"type": "delivery", "body": "The result is 265."},
             ],
-            image=os.environ["HIVELANE_TEST_PYTHON_IMAGE"],
+            **executor,
         )
         self.assertEqual(status, 200)
         self.assertEqual(reply["body"], "The result is 265.")
         self.assertIn("258", self.prompts[1])
         self.assertIn("265", self.prompts[2])
         self.assertNotIn("print(sum", str(self.prompts))
+
+    def test_named_single_source_requires_read_before_delivery(self):
+        self.data["skill"] = f"Use {REF} to answer the question."
+        status, _ = self.infer(
+            [{"type": "delivery", "body": "An invented answer."}],
+            files={REF: BUNDLE[REF]},
+        )
+        self.assertEqual(status, 502)
+        self.assertNotIn('"enum": ["question", "delivery"]', self.prompts[0])
+
+    def test_model_cannot_inject_operator_trace(self):
+        status, _ = self.infer(
+            [{"type": "delivery", "body": "42", "_trace": ["python"]}],
+            files={REF: BUNDLE[REF]},
+        )
+        self.assertEqual(status, 502)
+
+    def test_socket_trace_requires_exact_root_owned_target(self):
+        from unittest.mock import patch
+
+        from hivelane_worker.hosted_turn import selected_for_trace
+
+        socket_path = str(self.state / "execute.sock")
+        self.assertFalse(selected_for_trace(socket_path, SKILL_ID))
+        self.assertFalse(selected_for_trace(None, SKILL_ID))
+        marker = self.state / "trace-skill"
+        marker.write_text(SKILL_ID)
+        with patch.object(
+            Path, "lstat", return_value=Mock(st_uid=0, st_mode=0o100644, st_size=36)
+        ):
+            self.assertTrue(selected_for_trace(socket_path, SKILL_ID))
+            self.assertFalse(selected_for_trace(socket_path, str(uuid4())))
+        with patch.object(
+            Path, "lstat", return_value=Mock(st_uid=0, st_mode=0o100666, st_size=36)
+        ):
+            self.assertFalse(selected_for_trace(socket_path, SKILL_ID))

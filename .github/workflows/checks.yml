@@ -24,4 +24,5 @@ jobs:
           image_id=$(docker image inspect --format '{{.Id}}' python:3.12-slim)
           test -n "$image_id"
           HIVELANE_TEST_PYTHON_IMAGE="$image_id" uv run --frozen python -m unittest -v \
-            test_skill_runtime.SkillRuntimeTests.test_real_crew_script_and_generated_python
+            test_skill_runtime.SkillRuntimeTests.test_real_crew_script_and_generated_python \
+            test_skill_runtime.SkillRuntimeTests.test_real_crew_script_and_generated_python_via_socket

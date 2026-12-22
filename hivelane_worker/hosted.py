@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from .hosted_tools import MAX_STEPS
 from .model import typed_reply
 from .sandbox import SandboxError, execute
 from .skill_files import is_script, unique, unpack
@@ -121,7 +122,12 @@ def docker_environment():
     }
 
 
-def run_kiro(data, state, port, image=None):
+def run_kiro(data, state, port, image=None, socket_path=None):
+    if image is not None and socket_path is not None:
+        raise ValueError("Choose a single Python executor")
+    executor = [image] if image else []
+    if socket_path is not None:
+        executor = ["", socket_path]
     with tempfile.TemporaryDirectory(prefix="worker-", dir=state) as tmp:
         directory = Path(tmp).resolve()
         workspace = directory / "work"
@@ -133,7 +139,7 @@ def run_kiro(data, state, port, image=None):
                 "-B",
                 str(TURN_SCRIPT),
                 str(port),
-                *([image] if image else []),
+                *executor,
             ],
             cwd=workspace,
             env={
@@ -152,7 +158,21 @@ def run_kiro(data, state, port, image=None):
             timeout=85,
             check=True,
         )
-        return json.loads(result.stdout, object_pairs_hook=unique)
+        reply = json.loads(result.stdout, object_pairs_hook=unique)
+        if isinstance(reply, dict) and "_trace" in reply:
+            # Only the operator-selected turn can supply this internal field.
+            steps = reply.pop("_trace")
+            if (
+                not identifier(data.get("skill_id"))
+                or not identifier(data.get("turn_id"))
+                or not isinstance(steps, list)
+                or len(steps) > MAX_STEPS
+                or any(step not in ("read", "script", "python") for step in steps)
+            ):
+                raise ValueError("Invalid tool trace")
+            trace = {key: data[key] for key in ("turn_id", "skill_id")}
+            print(json.dumps({**trace, "steps": steps}), file=sys.stderr, flush=True)
+        return reply
 
 
 class Fleet:
@@ -325,9 +345,14 @@ def main():
     parser.add_argument("--bearer-file", type=Path, required=True)
     parser.add_argument("--port", type=int, default=18866)
     parser.add_argument("--model-port", type=int, default=18865)
-    parser.add_argument(
+    executor = parser.add_mutually_exclusive_group()
+    executor.add_argument(
         "--sandbox-image",
         help="Enable Python using an installed Docker image ID (sha256:...)",
+    )
+    executor.add_argument(
+        "--sandbox-socket",
+        help="Enable Python via an absolute path to a local sandbox Unix socket",
     )
     args = parser.parse_args()
     if (
@@ -338,21 +363,22 @@ def main():
         parser.error("Choose distinct valid ports")
     os.umask(0o077)
     key = read_key(args.bearer_file)
-    if args.sandbox_image is not None:
+    image, socket_path = args.sandbox_image, args.sandbox_socket
+    python_enabled = image is not None or socket_path is not None
+    if python_enabled:
         try:
-            # Probe the same local daemon that the disposable turn will use,
-            # regardless of the operator's interactive Docker context.
-            os.environ["DOCKER_HOST"] = docker_environment()["DOCKER_HOST"]
-            if execute(args.sandbox_image, source="print(17)") != "17\n":
+            if image is not None:
+                # Probe the same local daemon that the disposable turn will use,
+                # regardless of the operator's interactive Docker context.
+                os.environ["DOCKER_HOST"] = docker_environment()["DOCKER_HOST"]
+            if execute(image, socket_path=socket_path, source="print(17)") != "17\n":
                 raise ValueError
         except (SandboxError, ValueError):
-            parser.error(
-                "Python sandbox self-test failed. Check the image and local Docker socket."
-            )
+            parser.error("Python sandbox self-test failed. Check the local executor.")
     fleet = Fleet(
         args.state,
-        lambda data: run_kiro(data, args.state, args.model_port, args.sandbox_image),
-        python_enabled=args.sandbox_image is not None,
+        lambda data: run_kiro(data, args.state, args.model_port, image, socket_path),
+        python_enabled=python_enabled,
     )
     with make_server(args.port, key, fleet) as server:
         server.serve_forever()

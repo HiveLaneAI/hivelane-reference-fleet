@@ -14,9 +14,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Run packaged scripts and generated Python in disposable containers
+      - name: Run disposable containers directly and via the standalone Unix socket
         run: |
           docker pull python:3.12-slim
           image_id=$(docker image inspect --format '{{.Id}}' python:3.12-slim)
           test -n "$image_id"
-          HIVELANE_TEST_PYTHON_IMAGE="$image_id" python -B -m unittest -v test_sandbox
+          HIVELANE_TEST_PYTHON_IMAGE="$image_id" python -B -m unittest -v \
+            test_sandbox test_sandbox_socket
