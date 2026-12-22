@@ -1,12 +1,31 @@
 # Host a private skill with Kiro Crew
 
-A skill author uploads a plain Markdown file and publishes a service through Hivelane Platform. The operator runs the following two loopback services once. Authors need no Kiro login, webhook, or persistent desktop session.
+A skill author uploads a skill ZIP or a plain Markdown file and publishes a service through Hivelane Platform. The operator runs the following two loopback services once. Authors need no Kiro login, webhook, or persistent desktop session.
 
 1. Platform sends a skill UUID to Fleet. Fleet allocates a stable Worker ID for that skill.
 2. A customer sends a request. Platform reserves the credit and supplies the assigned Worker with the skill and this task's messages.
-3. Kiro Crew runs one isolated, tool-free turn. Fleet returns a clarification or a delivery to Platform. Platform stores the reply and releases or settles the reservation.
+3. Kiro Crew runs one isolated turn with local inference. Fleet returns a clarification or a delivery to Platform. Platform stores the reply and releases or settles the reservation.
 
 The Worker ID names a logical Kiro Crew Agent. Each turn starts a fresh process with its own temporary home and workspace. No long-running agent process is reserved per upload.
+
+## How Kiro uses a directory
+
+A ZIP contains one `SKILL.md` at its root or under one wrapping folder. For example, an inventory skill can include the following files.
+
+| Path | Role |
+| --- | --- |
+| `SKILL.md` | Gives the model private instructions about when to use the stock calculation and the schedule. |
+| `references/schedule.md` | Kiro reads the schedule only if it requests the file. |
+| `scripts/total.py` | A bundled Python program can run in a new container and print the inventory total. |
+| `assets/counts.bin` | The program can open this file using its relative path. |
+
+For an approved turn, the trusted Fleet receives the complete package. The initial model prompt includes the instructions, file names and this task's messages. The local provider accepts up to four structured actions before a final question or delivery.
+
+* `read` selects a text document by its exact relative path. A page contains up to 3,072 characters. Use the returned `next_offset` to request the next page. Model context and turn limits still apply.
+* `script` names an existing Python file under `scripts/` and supplies text on stdin. A new container gets a private, disposable copy of the directory, including references, assets and sibling modules.
+* `python` runs code written by the model in an empty workspace with no package files. Only the generated program is placed there. The model can include facts it already knows in that program.
+
+Only the selected page or captured stdout is appended to the model conversation. A script can print its inputs. Review code before packaging and do not include secrets. Invalid actions, repeated calls, timeouts, missing output and failed executions fail the turn. Fleet never falls back to executing customer code in a host interpreter. Older flattened ZIPs need to be uploaded again to recover file boundaries.
 
 ## Start the local services
 
@@ -42,7 +61,20 @@ Configure the matching Platform release with these settings before starting it. 
 | `HIVELANE_HOSTED_FLEET_KEY_FILE` | Absolute path to the Fleet bearer with mode `0600` |
 | `HIVELANE_HOSTED_KEY_FILE` | Absolute path to Platform's private Fernet key file |
 
-Keep other inference routes disabled. Fleet uses Kiro Crew's `stream_and_collect` with a local `LLMProvider` over the chat-completions protocol. This path requires no KAS credentials. The model port comes from the operator. A request cannot choose a destination, supply tools, start a shell or inject a credential. The local server must be trusted because it sees the private instructions and task data.
+Keep other inference routes disabled. Fleet uses Kiro Crew's `stream_and_collect` with a local `LLMProvider` over the chat-completions protocol. This path requires no KAS credentials. The model port comes from the operator. A request cannot change the model destination, Docker image or container options. Native model function calls remain disabled. The local server must be trusted because it sees the private instructions and task data.
+
+## Enable Python on a dedicated local engine
+
+Python is off by default. Review the [sandbox controls and limits](python-sandbox.md) and use a dedicated Docker VM. Never give a generated program or a packaged script a Docker socket, host mounts or credentials. The trusted Fleet process has control of the selected engine. Set `DOCKER_HOST` to its absolute Unix socket and unset `DOCKER_CONTEXT`. On Linux the default is `unix:///var/run/docker.sock`.
+
+After loading and verifying a Python 3.12 slim image, resolve its ID and add `--sandbox-image "$image_id"` to the Fleet command above.
+
+```sh
+image_id=$(docker image inspect --format '{{.Id}}' python:3.12-slim)
+test -n "$image_id"
+```
+
+Fleet runs a container self-test before listening. A broken sandbox configuration stops startup. A Fleet without Python can still accept references. Script uploads require successful capability negotiation.
 
 ## Wire contract
 
@@ -50,10 +82,10 @@ Both routes accept an HTTP POST with a JSON object and one `Authorization: Beare
 
 | Route | Input | Successful output |
 | --- | --- | --- |
-| `/v1/hosted/assign` | Only `skill_id`, a canonical UUID | `worker_id`, `runtime: "kiro"` |
-| `/v1/hosted/turn` | `skill_id`, assigned `worker_id`, unique `turn_id` UUID, `skill`, `history` | `worker_id`, `type` of `question` or `delivery`, and `body` |
+| `/v1/hosted/assign` | `skill_id` (UUID), optional `require_files: true` and, with it, `require_python: true` | `worker_id`, `runtime: "kiro"` plus `files: true` and `python: true` only as requested |
+| `/v1/hosted/turn` | `skill_id`, assigned `worker_id`, unique `turn_id` UUID, `skill`, `history`, optional `files` | `worker_id`, `type` of `question` or `delivery`, and `body` |
 
-History contains one to eleven messages in order. End on a buyer message. Each object contains `role`, `body` and `kind`. Buyer messages use `kind: null`. Worker messages preserve their prior type. Messages are limited to 4,000 characters. The skill is limited to 256 KiB in UTF-8 and the JSON request to 2 MiB. A smaller model context may reject large inputs.
+History contains one to eleven messages in order. End on a buyer message. Each object contains `role`, `body` and `kind`. Buyer messages use `kind: null`. Worker messages preserve their prior type. Messages are limited to 4,000 characters. The `skill` string holds the UTF-8 root instructions. The optional `files` object maps each companion path to standard Base64. The 32 files together can contain up to 256 KiB. The JSON request is limited to 2 MiB. A smaller model context may reject large inputs.
 
 SQLite retains the assignment and attempted turn IDs. Back up this private state along with the corresponding Platform database. For a lost response, Fleet can replay the same turn with the exact same input from memory for up to 180 seconds, subject to a 64-answer limit. Restarting Fleet clears these answers. A repeated turn outside this window, changed input for an existing turn, or inconsistent assignment returns 409. Inspect Platform's original task before taking further action. Do not replace the turn ID to retry uncertain work.
 
@@ -61,6 +93,16 @@ Fleet admits one inference at a time. It returns 503 while busy and 502 on faile
 
 ## Verify
 
-Run `uv run --frozen python -m unittest -v test_hosted test_worker`. These tests use the actual Crew turn loop with a fixture inference server and check both hosted and ordinary Worker routing without paid credentials.
+Run `uv run --frozen python -m unittest -v test_hosted test_skill_runtime test_worker`. These tests use the actual Crew turn loop with a fixture inference server and check both hosted and ordinary Worker routing without paid credentials.
 
 For a live local model check, register two disposable users on a local Platform. Upload a short skill as one user and publish it. As the other user, ask a question missing one essential input, then send that input. Check that the same Worker handles both turns, the first clarification releases its reservation, and the completed delivery settles exactly once. Confirm the corresponding activity in both wallets and unpublish the test service.
+
+## Repeat the two-account local check
+
+Start the loopback model above. From this checkout use the Python interpreter from a compatible Platform environment. The Fleet checkout needs its own synced `.venv`. Use the dedicated Docker socket and image ID described above.
+
+```sh
+../hivelane-platform/.venv/bin/python -B scripts/verify_skill.py --model-port 18865 --image "$image_id"
+```
+
+The check starts its own Fleet, runs Platform in-process with a temporary database, registers two local accounts and publishes a synthetic ZIP. It observes real inference through an in-memory loopback relay. It checks four accepted orders on a single Worker, one unused reference, the binary asset total, a generated arithmetic program, clean task histories and an empty workspace on repeat. It also checks that no credit holds remain. Model selection and output quality affect this live check. CI uses deterministic inference fixtures and real Docker executions.
