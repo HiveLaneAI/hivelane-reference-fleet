@@ -1,6 +1,7 @@
 """Only typed, bounded local actions are available in a hosted Crew turn."""
 
 import json
+import re
 import time
 
 from . import sandbox
@@ -18,6 +19,20 @@ Actions:
 - {"type":"delivery","body":"answer to the user"}
 - {"type":"question","body":"ask for essential missing information"}
 """
+
+
+def generated_source(source):
+    """Accept a single arithmetic expression even if the model appends a guess."""
+    if isinstance(source, str) and source.count("=") == 1:
+        expression, guess = source.split("=")
+        if re.fullmatch(
+            r"[0-9]+(?:\.[0-9]+)?(?: *[-+*/%] *[0-9]+(?:\.[0-9]+)?)+",
+            expression.strip(" "),
+        ) and re.fullmatch(r" *[-+]?[0-9][0-9,]*(?:\.[0-9]+)? *", guess):
+            # Discard the predicted value even in subsequent model history.
+            # Only the isolated interpreter evaluates the expression.
+            return f"print({expression.strip()})"
+    return source
 
 
 def action(name, **fields):

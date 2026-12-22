@@ -16,7 +16,7 @@ from kiro_crew.providers.base import (
     LLMProvider,
 )
 
-from hivelane_worker.hosted_tools import MAX_STEPS, SkillTools
+from hivelane_worker.hosted_tools import MAX_STEPS, SkillTools, generated_source
 from hivelane_worker.skill_files import unique, unpack
 
 SYSTEM = (
@@ -153,6 +153,15 @@ class LocalModel(LLMProvider):
                 "question",
             ):
                 return text
+            if (
+                isinstance(choice, dict)
+                and choice.get("type") == "python"
+                and "source" in choice
+            ):
+                source = generated_source(choice["source"])
+                if source != choice["source"]:
+                    choice["source"] = source
+                    text = json.dumps(choice, ensure_ascii=False)
             result = self.tools.invoke(choice)
             self.steps.append(choice["type"])
             if choice["type"] == "read":
