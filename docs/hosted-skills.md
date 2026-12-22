@@ -25,6 +25,8 @@ For an approved turn, the trusted Fleet receives the complete package. The initi
 * `script` names an existing Python file under `scripts/` and supplies text on stdin. A new container gets a private, disposable copy of the directory, including references, assets and sibling modules.
 * `python` runs code written by the model in an empty workspace with no package files. Only the generated program is placed there. The model can include facts it already knows in that program.
 
+For simple arithmetic, Kiro can produce an expression followed by a predicted value. Fleet discards that prediction before execution. If the first tool runs the integer expression in the request and the delivery contains only a number, Fleet uses the exact digits returned by the sandbox. Other program output and prose still require review.
+
 Only the selected page or captured stdout is appended to the model conversation. A script can print its inputs. Review code before packaging and do not include secrets. Invalid actions, repeated calls, timeouts, missing output and failed executions fail the turn. Fleet never falls back to executing customer code in a host interpreter. Older flattened ZIPs need to be uploaded again to recover file boundaries.
 
 ## Start the local services
