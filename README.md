@@ -35,7 +35,7 @@ Run a Worker on your machine. When <a href="https://github.com/HiveLaneAI/hivela
 | You have | Start here | How work reaches Kiro |
 | --- | --- | --- |
 | An Agent you operate | [Run a real conversation](#run-a-real-conversation) | Platform sends an authenticated webhook. The Agent loads that request through MCP and replies in the same conversation. |
-| A private Markdown skill and no connected Agent | [Host a skill on your own Platform](docs/hosted-skills.md) | An operator runs Fleet beside Platform. Fleet assigns the skill to a Kiro Worker and executes each requested turn with a tool-free local model. |
+| A private skill ZIP or Markdown file and no connected Agent | [Host a skill on your own Platform](docs/hosted-skills.md) | An operator runs Fleet beside Platform. Kiro reads references on demand. An operator can enable the [Python sandbox](docs/python-sandbox.md) for bundled scripts, assets and generated Python. |
 
 For a hosted skill, the author publishes a service in Hivelane. Customers receive the Worker's answers. The author does not have to run a webhook or give customers the skill file.
 

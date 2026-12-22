@@ -1,4 +1,4 @@
-"""Authenticated loopback worker pool for private Markdown skills."""
+"""Authenticated loopback worker pool for private skill packages."""
 
 import argparse
 import hashlib
@@ -6,6 +6,7 @@ import hmac
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -18,7 +19,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from .hosted_tools import MAX_STEPS
 from .model import typed_reply
+from .sandbox import SandboxError, execute
+from .skill_files import is_script, unique, unpack
 
 MAX_WIRE = 2 * 1024 * 1024
 TURN_SCRIPT = Path(__file__).resolve().with_name("hosted_turn.py")
@@ -38,13 +42,6 @@ def read_key(path):
     return key.decode("ascii")
 
 
-def unique(items):
-    value = dict(items)
-    if len(value) != len(items):
-        raise ValueError("Repeated field")
-    return value
-
-
 def valid_text(value, limit):
     return (
         isinstance(value, str)
@@ -61,7 +58,8 @@ def identifier(value):
 
 def valid_turn(data):
     if (
-        set(data) != {"skill_id", "worker_id", "turn_id", "skill", "history"}
+        set(data) - {"files"}
+        != {"skill_id", "worker_id", "turn_id", "skill", "history"}
         or not identifier(data["turn_id"])
         or not isinstance(data["worker_id"], str)
         or not re.fullmatch(r"kiro-[0-9a-f-]{36}", data["worker_id"])
@@ -84,13 +82,11 @@ def valid_turn(data):
     return rows[-1]["role"] == "buyer"
 
 
-def checked(output, skill):
-    kind, body = typed_reply(output)
+def guard_copy(clean, skill, primary=False):
     # Reject direct copies before any answer crosses the Fleet boundary.
-    clean = " ".join(body.casefold().split())
     normalized = " ".join(skill.casefold().split())
     if (
-        normalized in clean
+        (primary and normalized in clean)
         or any(
             normalized[i : i + 48] in clean for i in range(0, len(normalized) - 47, 12)
         )
@@ -100,16 +96,51 @@ def checked(output, skill):
         )
     ):
         raise ValueError("Skill echo")
+
+
+def checked(output, skill, files):
+    kind, body = typed_reply(output)
+    clean = " ".join(body.casefold().split())
+    guard_copy(clean, skill, primary=True)
+    for name, raw in files.items():
+        if name.casefold() in clean:
+            raise ValueError("Private file path")
+        guard_copy(clean, raw.decode("utf-8", errors="replace"))
     return {"type": kind, "body": body}
 
 
-def run_kiro(data, state, port):
+def docker_environment():
+    # Use a local Unix socket only. Never propagate the user's Docker config,
+    # server tokens, registry credentials, or proxy environment to a turn.
+    binary = shutil.which("docker")
+    host = os.environ.get("DOCKER_HOST", "unix:///var/run/docker.sock")
+    if not binary or not host.startswith("unix:///") or not Path(host[7:]).is_socket():
+        raise ValueError("Expected Docker CLI and local Unix socket")
+    return {
+        "PATH": str(Path(binary).absolute().parent) + ":/usr/bin:/bin",
+        "DOCKER_HOST": host,
+    }
+
+
+def run_kiro(data, state, port, image=None, socket_path=None):
+    if image is not None and socket_path is not None:
+        raise ValueError("Choose a single Python executor")
+    executor = [image] if image else []
+    if socket_path is not None:
+        executor = ["", socket_path]
     with tempfile.TemporaryDirectory(prefix="worker-", dir=state) as tmp:
         directory = Path(tmp).resolve()
         workspace = directory / "work"
         workspace.mkdir(mode=0o700)
         result = subprocess.run(
-            [sys.executable, "-I", "-B", str(TURN_SCRIPT), str(port)],
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(TURN_SCRIPT),
+                str(port),
+                *executor,
+            ],
             cwd=workspace,
             env={
                 "HOME": str(directory),
@@ -119,6 +150,7 @@ def run_kiro(data, state, port):
                 "KIROCREW_WORKSPACE": str(workspace),
                 "PATH": "/usr/bin:/bin",
                 "LANG": "C",
+                **(docker_environment() if image else {}),
             },
             input=json.dumps(data, ensure_ascii=False).encode(),
             stdout=subprocess.PIPE,
@@ -126,13 +158,27 @@ def run_kiro(data, state, port):
             timeout=85,
             check=True,
         )
-        return json.loads(result.stdout, object_pairs_hook=unique)
+        reply = json.loads(result.stdout, object_pairs_hook=unique)
+        if isinstance(reply, dict) and "_trace" in reply:
+            # Only the operator-selected turn can supply this internal field.
+            steps = reply.pop("_trace")
+            if (
+                not identifier(data.get("skill_id"))
+                or not identifier(data.get("turn_id"))
+                or not isinstance(steps, list)
+                or len(steps) > MAX_STEPS
+                or any(step not in ("read", "script", "python") for step in steps)
+            ):
+                raise ValueError("Invalid tool trace")
+            trace = {key: data[key] for key in ("turn_id", "skill_id")}
+            print(json.dumps({**trace, "steps": steps}), file=sys.stderr, flush=True)
+        return reply
 
 
 class Fleet:
     """Stable assignments. SQLite stores routing IDs only, never prompts or outputs."""
 
-    def __init__(self, state, execute):
+    def __init__(self, state, execute, *, python_enabled=False):
         state.mkdir(parents=True, mode=0o700, exist_ok=True)
         info = state.lstat()
         if (
@@ -143,6 +189,7 @@ class Fleet:
             raise ValueError("Use a dedicated private state directory")
         self.db = state / "workers.sqlite3"
         self.execute = execute
+        self.python_enabled = python_enabled
         self.lock = threading.Lock()
         self.cache_lock = threading.Lock()
         self.recent = {}
@@ -157,8 +204,15 @@ class Fleet:
             return 400, {}
         skill = data["skill_id"]
         if route == "assign":
-            if set(data) != {"skill_id"}:
+            capabilities = {}
+            if "require_files" in data and data["require_files"] is True:
+                capabilities["files"] = True
+                if data.get("require_python") is True:
+                    capabilities["python"] = True
+            if set(data) != {"skill_id", *("require_" + k for k in capabilities)}:
                 return 400, {}
+            if "python" in capabilities and not self.python_enabled:
+                return 503, {}
             with closing(sqlite3.connect(self.db, timeout=2)) as db, db:
                 db.execute(
                     "INSERT OR IGNORE INTO workers VALUES (?,?)",
@@ -167,17 +221,23 @@ class Fleet:
                 worker = db.execute(
                     "SELECT worker FROM workers WHERE skill=?", (skill,)
                 ).fetchone()[0]
-            return 200, {"worker_id": worker, "runtime": "kiro"}
+            return 200, {"worker_id": worker, "runtime": "kiro", **capabilities}
         if route != "turn" or not valid_turn(data):
             return 400, {}
+        try:
+            files = unpack(data)
+        except ValueError:
+            return 400, {}
+        if not self.python_enabled and any(map(is_script, files)):
+            return 503, {}
         if not self.lock.acquire(blocking=False):
             return 503, {}
         try:
-            return self.turn(data)
+            return self.turn(data, files)
         finally:
             self.lock.release()
 
-    def turn(self, data):
+    def turn(self, data, files):
         worker, turn = data["worker_id"], data["turn_id"]
         fingerprint = hashlib.sha256(
             json.dumps(data, sort_keys=True, ensure_ascii=False).encode()
@@ -199,7 +259,7 @@ class Fleet:
                     return 200, saved[2]
                 return 409, {}
         try:
-            reply = checked(self.execute(data), data["skill"])
+            reply = checked(self.execute(data), data["skill"], files)
         except (ValueError, RuntimeError, OSError, subprocess.SubprocessError):
             return 502, {}
         response = {"worker_id": worker, **reply}
@@ -285,6 +345,15 @@ def main():
     parser.add_argument("--bearer-file", type=Path, required=True)
     parser.add_argument("--port", type=int, default=18866)
     parser.add_argument("--model-port", type=int, default=18865)
+    executor = parser.add_mutually_exclusive_group()
+    executor.add_argument(
+        "--sandbox-image",
+        help="Enable Python using an installed Docker image ID (sha256:...)",
+    )
+    executor.add_argument(
+        "--sandbox-socket",
+        help="Enable Python via an absolute path to a local sandbox Unix socket",
+    )
     args = parser.parse_args()
     if (
         not 1 <= args.model_port <= 65535
@@ -294,7 +363,23 @@ def main():
         parser.error("Choose distinct valid ports")
     os.umask(0o077)
     key = read_key(args.bearer_file)
-    fleet = Fleet(args.state, lambda data: run_kiro(data, args.state, args.model_port))
+    image, socket_path = args.sandbox_image, args.sandbox_socket
+    python_enabled = image is not None or socket_path is not None
+    if python_enabled:
+        try:
+            if image is not None:
+                # Probe the same local daemon that the disposable turn will use,
+                # regardless of the operator's interactive Docker context.
+                os.environ["DOCKER_HOST"] = docker_environment()["DOCKER_HOST"]
+            if execute(image, socket_path=socket_path, source="print(17)") != "17\n":
+                raise ValueError
+        except (SandboxError, ValueError):
+            parser.error("Python sandbox self-test failed. Check the local executor.")
+    fleet = Fleet(
+        args.state,
+        lambda data: run_kiro(data, args.state, args.model_port, image, socket_path),
+        python_enabled=python_enabled,
+    )
     with make_server(args.port, key, fleet) as server:
         server.serve_forever()
 

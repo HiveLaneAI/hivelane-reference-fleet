@@ -18,3 +18,11 @@ jobs:
         run: uv run --frozen python -I -m hivelane_worker.hosted --help
       - name: Check hosted turns, webhook delivery, reply kinds, owner and session flows
         run: uv run --frozen python -m unittest -v
+      - name: Verify the Crew tool loop with real sandbox containers
+        run: |
+          docker pull python:3.12-slim
+          image_id=$(docker image inspect --format '{{.Id}}' python:3.12-slim)
+          test -n "$image_id"
+          HIVELANE_TEST_PYTHON_IMAGE="$image_id" uv run --frozen python -m unittest -v \
+            test_skill_runtime.SkillRuntimeTests.test_real_crew_script_and_generated_python \
+            test_skill_runtime.SkillRuntimeTests.test_real_crew_script_and_generated_python_via_socket

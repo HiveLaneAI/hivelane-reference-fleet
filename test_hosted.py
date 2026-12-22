@@ -1,5 +1,6 @@
 """Local Hosted Skill contract. The Kiro Crew integration replaces only HTTP inference."""
 
+import io
 import json
 import os
 import tempfile
@@ -12,7 +13,9 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
+from hivelane_worker import hosted, sandbox
 from hivelane_worker.hosted import Fleet, make_server, read_key, run_kiro
+from test_sandbox_socket import listening
 
 KEY = "k" * 44
 SKILL = "Make a staffing estimate from the queue size and capacity per shift."
@@ -91,6 +94,101 @@ class HostedTests(unittest.TestCase):
         for data in ({"skill_id": SKILL_ID, "skill": SKILL}, {"skill_id": "../danger"}):
             self.assertEqual(post(self.port, "assign", data)[0], 400)
         self.execute.assert_not_called()
+
+    def test_socket_startup_probes_the_configured_path_and_never_uses_docker(self):
+        def probe(peer):
+            request = sandbox._receive_frame(peer, sandbox.MAX_PAYLOAD, 2)
+            self.assertEqual(
+                request, sandbox._payload("print(17)", "", {}, "generated.py")
+            )
+            sandbox._send_frame(peer, b"17\n")
+
+        with (
+            listening(probe) as path,
+            patch(
+                "sys.argv",
+                [
+                    "hosted",
+                    "--state",
+                    str(self.state),
+                    "--bearer-file",
+                    "key",
+                    "--sandbox-socket",
+                    path,
+                ],
+            ),
+            patch.object(hosted, "read_key", return_value=KEY),
+            patch.object(hosted, "docker_environment") as docker,
+            patch.object(hosted, "make_server") as server,
+            patch.object(hosted.subprocess, "run") as turn,
+            patch("sys.stderr", new_callable=io.StringIO) as log,
+        ):
+            hosted.main()
+            fleet = server.call_args.args[2]
+            self.assertTrue(fleet.python_enabled)
+            turn.return_value.stdout = json.dumps(self.execute.return_value)
+            self.assertEqual(fleet.execute({}), self.execute.return_value)
+            self.assertEqual(turn.call_args.args[0][-2:], ["", path])
+            self.assertNotIn("DOCKER_HOST", turn.call_args.kwargs["env"])
+            self.assertNotIn(path, str(turn.call_args.kwargs))
+            self.assertEqual(log.getvalue(), "")
+            docker.assert_not_called()
+
+    def test_invalid_executor_or_probe_stops_startup(self):
+        args = [
+            "hosted",
+            "--state",
+            str(self.state),
+            "--bearer-file",
+            "key",
+            "--sandbox-socket",
+            "/run/execute.sock",
+        ]
+        for extra in ([], ["--sandbox-image", "sha256:" + "f" * 64]):
+            with (
+                self.subTest(extra=extra),
+                patch("sys.argv", args + extra),
+                patch("sys.stderr", new_callable=io.StringIO),
+                patch.object(hosted, "read_key", return_value=KEY),
+                patch.object(hosted, "execute", return_value="unexpected") as execute,
+                patch.object(hosted, "make_server") as server,
+                self.assertRaises(SystemExit),
+            ):
+                hosted.main()
+            server.assert_not_called()
+            self.assertEqual(execute.call_count, 0 if extra else 1)
+
+    def test_trace_is_stripped_and_limited_to_uuids_and_known_actions(self):
+        data = payload("worker-id")
+        steps = ["read", "script", "python"]
+        with (
+            patch.object(hosted.subprocess, "run") as turn,
+            patch("sys.stderr", new_callable=io.StringIO) as log,
+        ):
+
+            def traced(request, actions):
+                turn.return_value.stdout = json.dumps(
+                    self.execute.return_value | {"_trace": actions}
+                )
+                return run_kiro(
+                    request, self.state, 18865, socket_path="/run/execute.sock"
+                )
+
+            for request, actions in (
+                (data, "python"),
+                (data, ["private"]),
+                (data, steps * 2),
+                (data | {"turn_id": "private"}, steps),
+                (data | {"skill_id": "private"}, steps),
+            ):
+                with self.assertRaises(ValueError):
+                    traced(request, actions)
+            self.assertEqual(log.getvalue(), "")
+            self.assertEqual(traced(data, steps), self.execute.return_value)
+            self.assertEqual(
+                json.loads(log.getvalue()),
+                {"turn_id": data["turn_id"], "skill_id": SKILL_ID, "steps": steps},
+            )
 
     def test_assignment_is_durable_and_replies_are_bound(self):
         worker = self.assign()

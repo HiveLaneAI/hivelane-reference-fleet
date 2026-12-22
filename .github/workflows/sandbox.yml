@@ -1,0 +1,23 @@
+name: Python sandbox
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  sandbox:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run disposable containers directly and via the standalone Unix socket
+        run: |
+          docker pull python:3.12-slim
+          image_id=$(docker image inspect --format '{{.Id}}' python:3.12-slim)
+          test -n "$image_id"
+          HIVELANE_TEST_PYTHON_IMAGE="$image_id" python -B -m unittest -v \
+            test_sandbox test_sandbox_socket
