@@ -11,7 +11,7 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 from hivelane_worker.hosted import Fleet, run_kiro
-from hivelane_worker.hosted_tools import MAX_STEPS, PAGE, SkillTools
+from hivelane_worker.hosted_tools import MAX_STEPS, PAGE, SkillTools, generated_source
 from test_hosted import SKILL_ID, payload, running
 from test_sandbox_socket import standalone
 
@@ -206,8 +206,19 @@ class SkillRuntimeTests(unittest.TestCase):
 
     @unittest.skipUnless(os.getenv("HIVELANE_TEST_PYTHON_IMAGE"), "requires Docker")
     def test_real_crew_script_and_generated_python_via_socket(self):
-        with standalone(self, count=2) as path:
+        with standalone(self, count=3) as path:
             self.check_python_tools(socket_path=path)
+            self.data["turn_id"] = str(uuid4())
+            status, _ = self.infer(
+                [
+                    {"type": "python", "source": "826 * 626 + 199 = 521,675"},
+                    {"type": "delivery", "body": "517275"},
+                ],
+                socket_path=path,
+            )
+            self.assertEqual(status, 200)
+            self.assertIn("517275", self.prompts[1])
+            self.assertNotIn("521,675", self.prompts[1])
         self.assertNotIn(path, str(self.prompts))
 
     def check_python_tools(self, **executor):
@@ -227,6 +238,24 @@ class SkillRuntimeTests(unittest.TestCase):
         self.assertIn("258", self.prompts[1])
         self.assertIn("265", self.prompts[2])
         self.assertNotIn("print(sum", str(self.prompts))
+
+    def test_generated_equation_discards_only_numeric_predictions(self):
+        self.assertEqual(
+            generated_source("871 * 626 + 199 = 548,035"), "print(871 * 626 + 199)"
+        )
+        for source in (
+            "a = 2",
+            "print(8 == 9)",
+            "a = 2\nprint(a)",
+            "2 * 3 == 6",
+            "1 + 2 = 3\nprint(7)",
+            "1 + 2 = f()",
+            "a + b = 3",
+            "1 + 2 = 4 # note",
+            None,
+            {},
+        ):
+            self.assertEqual(generated_source(source), source)
 
     def test_named_single_source_requires_read_before_delivery(self):
         self.data["skill"] = f"Use {REF} to answer the question."
