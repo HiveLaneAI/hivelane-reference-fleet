@@ -188,16 +188,16 @@ class OwnerHost:
             try:
                 # Reopening a verified listener must not register another route
                 # or trigger a new model turn. A first connection starts unarmed.
-                if (
-                    self.session.path.exists()
-                    and (self.directory / "worker-verification.json").exists()
-                ):
+                proof = None
+                path = self.directory / "worker-verification.json"
+                if self.session.path.exists() and path.exists():
                     try:
-                        self.status()
-                    except (OSError, RuntimeError, KeyError, ValueError):
-                        self.heartbeat.ready.clear()
+                        proof = json.loads(path.read_text())
+                    except (OSError, ValueError):
+                        pass
                 with self.heartbeat.listening(
-                    lambda: http.is_alive() and worker.is_alive()
+                    lambda: http.is_alive() and worker.is_alive(),
+                    proof=proof,
                 ):
                     yield (
                         server.server_address

@@ -45,7 +45,9 @@ class WorkerHeartbeat:
         return INTERVAL
 
     @contextmanager
-    def listening(self, serving, *, verify_after_wake=False):
+    def listening(
+        self, serving, *, verify_after_wake=False, retry_status=False, proof=None
+    ):
         """Never hold up a webhook or a reply on an unavailable MCP connection."""
         stopped = threading.Event()
         wake = threading.Event()
@@ -55,16 +57,36 @@ class WorkerHeartbeat:
                 # The first linked reply can race the recorded HTTP response.
                 # Check setup only after a local wake, never the inbox.
                 wake.wait()
-                for delay in (0, 1, 5, 30, 60):
-                    if stopped.wait(delay) or not serving():
-                        return
+            if verify_after_wake or retry_status or proof is not None:
+                delay = INTERVAL if retry_status else 0
+                pending = iter((1, 5, 30))
+                while not stopped.wait(delay) and serving() and not self.ready.is_set():
                     try:
                         status = self.client.call("worker_request_status")
-                    except (OSError, RuntimeError, KeyError, ValueError):
+                    except (OSError, RuntimeError):
+                        # A transport outage must not force re-registration.
+                        delay = INTERVAL
                         continue
+                    except (KeyError, ValueError):
+                        break
+                    if (
+                        stopped.is_set()
+                        or not isinstance(status, dict)
+                        or "worker_heartbeat_available" not in status
+                    ):
+                        break
+                    delivery = status.get("delivery") or {}
+                    if proof is not None and proof != delivery.get("started_at"):
+                        break
                     if status.get("communication_ready"):
                         self.observe(status)
                         break
+                    if proof is not None or delivery.get("state") not in (
+                        "pending",
+                        "accepted",
+                    ):
+                        break
+                    delay = next(pending, INTERVAL)
             while not stopped.is_set():
                 self.ready.wait()
                 if stopped.is_set() or not serving():

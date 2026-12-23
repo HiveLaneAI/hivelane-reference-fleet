@@ -137,6 +137,12 @@ private state and receiver settings to resume renewal. If the route or grant
 changed, check its verification in Hivelane. A heartbeat cannot undo a manual
 pause or publish a withdrawn service.
 
+If the first status read fails after registration or while reopening a verified
+owner listener, the receiver retries `worker_request_status` once per minute.
+It does not register again, start a new check, resend work or read the inbox.
+The owner listener also matches the last local verification timestamp. If the
+Platform reports a different check, review the connection before resuming.
+
 Older Platforms continue using webhook delivery without renewals. Heartbeats
 never poll the inbox, call a model or create a billable task. Requester
 notifications, hosted skill runners and native MCP Events use separate routes.

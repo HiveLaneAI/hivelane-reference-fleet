@@ -15,7 +15,7 @@ from hivelane_worker.heartbeat import WorkerHeartbeat
 from hivelane_worker.owner import OwnerHost
 from hivelane_worker.receiver import receiver
 from hivelane_worker.runtime import process_wake, serve
-from hivelane_worker.session import write_private
+from hivelane_worker.session import WorkerSession, write_private
 from test_worker import Inbox
 
 URL = "https://receiver.example/routing/worker"
@@ -154,7 +154,16 @@ class HeartbeatTests(unittest.TestCase):
                 self.assertEqual(response.status, 200)
             return {"communication_ready": False}
 
-        checks = iter([{"communication_ready": False}, READY])
+        checks = iter(
+            [
+                {
+                    "communication_ready": False,
+                    "worker_heartbeat_available": False,
+                    "delivery": {"state": "accepted"},
+                },
+                READY,
+            ]
+        )
 
         def call(name, args=None, **kw):
             if name == "worker_request_status":
@@ -187,6 +196,96 @@ class HeartbeatTests(unittest.TestCase):
             serve(self.client, "A", self.directory, 0, self.fail)
         self.client.setup.assert_called_once_with(URL, KEY)
         self.assertEqual(remote.requests.count("inbox"), 1)
+
+    def test_standalone_startup_only_retries_the_worker_status(self):
+        session = WorkerSession("https://platform.example/mcp", self.directory, "A")
+        names = []
+        received = threading.Event()
+
+        def call(name, *args, **kwargs):
+            names.append(name)
+            if name == "identity":
+                return {"kind": "agent", "agent_id": "A", "setup_purpose": "worker"}
+            if name == "worker_request_status":
+                if names.count(name) < 3:
+                    raise OSError(KEY)
+                return READY
+            if name == "worker_heartbeat":
+                received.set()
+                return ACCEPTED
+            return {}
+
+        def stop_when_ready(*args, **kwargs):
+            self.assertTrue(received.wait(2))
+            raise KeyboardInterrupt
+
+        session.call = call
+        with (
+            patch.dict(os.environ, HIVELANE_WEBHOOK_KEY=KEY, HIVELANE_WEBHOOK_URL=URL),
+            patch("hivelane_worker.heartbeat.INTERVAL", 0.02),
+            patch("hivelane_worker.runtime.process_wake", side_effect=stop_when_ready),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            serve(session, "A", self.directory, 0, self.fail)
+        self.assertEqual(
+            names[:7],
+            [
+                "identity",
+                "select_connection_purpose",
+                "register_worker_webhook",
+                "worker_request_status",
+                "worker_request_status",
+                "worker_request_status",
+                "worker_heartbeat",
+            ],
+        )
+        self.assertEqual(names.count("register_worker_webhook"), 1)
+
+    def test_owner_startup_retries_network_errors_but_stops_on_old_or_changed_route(
+        self,
+    ):
+        host = OwnerHost(
+            self.directory,
+            "https://platform.example/mcp",
+            "A",
+            "https://receiver.example/routing",
+        )
+        host.session.path.touch()
+        write_private(self.directory / "worker-verification.json", 100)
+        old = dict(READY)
+        del old["worker_heartbeat_available"]
+
+        def check(response):
+            names = []
+            checked = threading.Event()
+            received = threading.Event()
+
+            def call(name, *args, **kwargs):
+                names.append(name)
+                if name == "worker_heartbeat":
+                    received.set()
+                    return ACCEPTED
+                if len(names) == 1:
+                    raise RuntimeError(KEY)
+                checked.set()
+                return response
+
+            host.session.call = call
+            with (
+                self.subTest(response=response),
+                patch("hivelane_worker.heartbeat.INTERVAL", 0.02),
+                host.listen(0, self.fail),
+            ):
+                self.assertTrue(checked.wait(2))
+                self.assertEqual(received.wait(0.2), response == READY)
+                self.assertEqual(names[:2], ["worker_request_status"] * 2)
+                self.assertEqual(names.count("worker_request_status"), 2)
+                self.assertLessEqual(
+                    set(names), {"worker_request_status", "worker_heartbeat"}
+                )
+
+        for response in (old, {**READY, "delivery": {"started_at": 101}}, READY):
+            check(response)
 
     def test_owner_startup_and_reconnect_require_local_worker_proof(self):
         host = OwnerHost(

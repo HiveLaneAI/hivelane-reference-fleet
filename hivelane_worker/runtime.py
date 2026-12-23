@@ -171,9 +171,12 @@ def serve(client, agent_id, state, port, turn):
             url = os.environ["HIVELANE_WEBHOOK_URL"]
             status = client.setup(url, key)
             heartbeat = WorkerHeartbeat(client, url, key)
-            heartbeat.observe(status)
+            heartbeat.observe(status or {})
             with heartbeat.listening(
-                http.is_alive, verify_after_wake=not status.get("communication_ready")
+                http.is_alive,
+                retry_status=status is None,
+                verify_after_wake=status is not None
+                and not status.get("communication_ready"),
             ) as processed:
                 while True:
                     wake.clear()
