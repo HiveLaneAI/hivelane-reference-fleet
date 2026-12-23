@@ -72,7 +72,7 @@ class OwnerHost:
                 "This host accepts only its operator-configured Hivelane MCP URL"
             )
         if renew or not self.session.path.exists():
-            self.heartbeat.ready.clear()
+            self.heartbeat.reset()
             self.session.authorize(approve, scopes=SCOPES, open_browser=open_browser)
         return self.identity()
 
@@ -102,6 +102,8 @@ class OwnerHost:
                         f"X-Hivelane-{header}-Key": self.keys[role],
                     },
                 )
+                if role == "worker":
+                    self.heartbeat.reset()
             return self.status(registered=roles)
 
     def status(self, *, registered=()):

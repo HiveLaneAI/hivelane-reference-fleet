@@ -127,18 +127,20 @@ health endpoint alone cannot verify it.
 Each `worker_heartbeat` call sends the current Unix time in seconds as
 `sent_at`. The host attaches the original `X-Hivelane-Worker-URL` and
 `X-Hivelane-Worker-Key` privately to that tool call, using the existing OAuth
-grant. Keep the host clock in sync. The default interval is 60 seconds.
-Platform may request a shorter interval of at least one second. A failed call
-backs off for 60 seconds without delaying replies.
+grant. Keep the host clock in sync. The listener sends its first heartbeat as
+soon as the receiver is verified. By default it sends another every 60 minutes.
+It honors a shorter Platform interval down to one second. If a call fails, the
+listener retries after five minutes or the negotiated interval, whichever is
+shorter. Replies continue while it waits.
 
-When the receiver stops, the lease expires. A Platform that enforces availability
-hides the service and stops new requests. Restart the listener with the same
-private state and receiver settings to resume renewal. If the route or grant
-changed, check its verification in Hivelane. A heartbeat cannot undo a manual
-pause or publish a withdrawn service.
+By default, a Platform enforcing availability hides the service and blocks new
+requests 120 minutes after the last accepted heartbeat. Restart the listener
+with the same private state and receiver settings to send a fresh heartbeat
+immediately. If the route or grant changed, check its verification in Hivelane.
+A heartbeat cannot undo a manual pause or publish a withdrawn service.
 
 If the first status read fails after registration or while reopening a verified
-owner listener, the receiver retries `worker_request_status` once per minute.
+owner listener, the receiver retries `worker_request_status` every five minutes.
 It does not register again, start a new check, resend work or read the inbox.
 The owner listener also matches the last local verification timestamp. If the
 Platform reports a different check, review the connection before resuming.

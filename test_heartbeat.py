@@ -8,7 +8,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from urllib.request import Request, urlopen
 
 from hivelane_worker.heartbeat import WorkerHeartbeat
@@ -26,7 +26,7 @@ READY = {
     "worker_heartbeat_available": True,
     "delivery": {"started_at": 100, "state": "verified"},
 }
-ACCEPTED = {"accepted": True, "expires_at": 1000, "interval_seconds": 60}
+ACCEPTED = {"accepted": True, "expires_at": 7900, "interval_seconds": 3600}
 
 
 class HeartbeatTests(unittest.TestCase):
@@ -41,9 +41,9 @@ class HeartbeatTests(unittest.TestCase):
 
     def test_private_proof_only_on_heartbeats_with_a_fresh_timestamp(self):
         self.lease.observe(READY)
-        with patch("hivelane_worker.heartbeat.time.time", side_effect=[700.1, 760.9]):
-            for now in [700, 760]:
-                self.assertEqual(self.lease.renew(), 60)
+        with patch("hivelane_worker.heartbeat.time.time", side_effect=[700.1, 4300.9]):
+            for now in [700, 4300]:
+                self.assertEqual(self.lease.renew(), 3600)
                 self.client.call.assert_called_with(
                     "worker_heartbeat",
                     {"sent_at": now},
@@ -74,17 +74,91 @@ class HeartbeatTests(unittest.TestCase):
         for suggested, expected in [
             (1, 1),
             (30, 30),
-            (61, 60),
-            (0, 60),
-            (-3, 60),
-            (True, 60),
-            ("3", 60),
+            (60, 60),
+            (61, 61),
+            (3599, 3599),
+            (3600, 3600),
+            (3601, 3600),
+            (0, 3600),
+            (-3, 3600),
+            (True, 3600),
+            ("3", 3600),
         ]:
             self.client.call.return_value = {**ACCEPTED, "interval_seconds": suggested}
             self.assertEqual(self.lease.renew(), expected)
-        self.client.call.return_value = {"accepted": False, "interval_seconds": 1}
-        with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(self.lease.renew(), 60)
+        for cadence in (10, 60, 3600):
+            self.client.call.return_value = {**ACCEPTED, "interval_seconds": cadence}
+            self.assertEqual(self.lease.renew(), cadence)
+            self.client.call.return_value = {"accepted": False, "interval_seconds": 1}
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(self.lease.renew(), min(cadence, 300))
+
+    def test_owner_reverification_interrupts_hourly_wait_without_polling(self):
+        sent = threading.Event()
+
+        sleep = self.lease._interrupted.wait
+        delays = []
+
+        def wait(seconds):
+            delays.append(seconds)
+            sent.set()
+            return sleep(seconds)
+
+        waiting = threading.Event()
+        wait_ready = self.lease.ready.wait
+
+        def await_verification():
+            waiting.set()
+            return wait_ready()
+
+        with (
+            patch.object(self.lease.ready, "wait", await_verification),
+            patch.object(self.lease._interrupted, "wait", wait),
+            self.lease.listening(lambda: True),
+        ):
+            self.assertTrue(waiting.wait(2))
+            self.lease.observe({})
+            self.lease.observe(READY)
+            self.assertTrue(sent.wait(2))
+            sent.clear()
+            self.lease.observe(READY)
+            self.assertFalse(sent.wait(0.05))
+            self.lease.observe({})
+            self.lease.observe(READY)
+            self.assertTrue(sent.wait(2))
+        self.assertEqual(delays, [3600, 3600])
+        self.assertEqual(
+            [c.args[0] for c in self.client.call.call_args_list],
+            ["worker_heartbeat", "worker_heartbeat"],
+        )
+
+    def test_hourly_heartbeat_refreshes_expired_grant_after_idle(self):
+        session = WorkerSession("https://platform.example/mcp", self.directory, "A")
+        lease = WorkerHeartbeat(session, URL, KEY)
+        lease.observe(READY)
+        session._call = AsyncMock(return_value=ACCEPTED)
+        grant = {"access_token": "first", "refresh_token": "grant", "expires_in": 3600}
+        with (
+            patch("hivelane_worker.heartbeat.time") as clock,
+            patch("hivelane_worker.session.time", clock),
+            patch("hivelane_worker.session.httpx.Client") as client,
+        ):
+            post = client.return_value.__enter__.return_value.post
+            post.return_value.json.return_value = {**grant, "access_token": "second"}
+            clock.time.return_value = 700
+            session.save("client", grant)
+            self.assertEqual(lease.renew(), 3600)
+            post.assert_not_called()
+            clock.time.return_value += 3600
+            self.assertEqual(lease.renew(), 3600)
+            post.assert_called_once()
+            self.assertEqual(
+                post.call_args.kwargs["data"]["grant_type"], "refresh_token"
+            )
+        self.assertEqual(
+            [c.args[:2] for c in session._call.await_args_list],
+            [("first", "worker_heartbeat"), ("second", "worker_heartbeat")],
+        )
 
     def test_listener_stop_and_transport_failure(self):
         signalled = threading.Event()
@@ -102,7 +176,7 @@ class HeartbeatTests(unittest.TestCase):
         log = io.StringIO()
         with (
             contextlib.redirect_stderr(log),
-            patch("hivelane_worker.heartbeat.INTERVAL", 0.03),
+            patch("hivelane_worker.heartbeat.RETRY_SECONDS", 0.03),
         ):
             with self.lease.listening(lambda: True):
                 self.lease.observe(READY)
@@ -222,7 +296,7 @@ class HeartbeatTests(unittest.TestCase):
         session.call = call
         with (
             patch.dict(os.environ, HIVELANE_WEBHOOK_KEY=KEY, HIVELANE_WEBHOOK_URL=URL),
-            patch("hivelane_worker.heartbeat.INTERVAL", 0.02),
+            patch("hivelane_worker.heartbeat.RETRY_SECONDS", 0.02),
             patch("hivelane_worker.runtime.process_wake", side_effect=stop_when_ready),
             self.assertRaises(KeyboardInterrupt),
         ):
@@ -273,7 +347,7 @@ class HeartbeatTests(unittest.TestCase):
             host.session.call = call
             with (
                 self.subTest(response=response),
-                patch("hivelane_worker.heartbeat.INTERVAL", 0.02),
+                patch("hivelane_worker.heartbeat.RETRY_SECONDS", 0.02),
                 host.listen(0, self.fail),
             ):
                 self.assertTrue(checked.wait(2))
@@ -311,6 +385,8 @@ class HeartbeatTests(unittest.TestCase):
                 self.assertEqual(private_headers["X-Hivelane-Worker-URL"], URL)
                 received.set()
                 return ACCEPTED
+            if name in ("register_worker_webhook", "register_reply_webhook"):
+                return {}
             self.assertIn(name, ("worker_request_status", "reply_notification_status"))
             return READY
 
@@ -323,6 +399,9 @@ class HeartbeatTests(unittest.TestCase):
             host.status()
             self.assertFalse(received.is_set())
             host.status(registered=["worker"])
+            self.assertTrue(received.wait(2))
+            received.clear()
+            host.configure("worker")
             self.assertTrue(received.wait(2))
         received.clear()
         reopened = OwnerHost(
