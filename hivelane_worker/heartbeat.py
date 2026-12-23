@@ -5,7 +5,8 @@ import threading
 import time
 from contextlib import contextmanager
 
-INTERVAL = 60
+INTERVAL = 60 * 60
+RETRY_SECONDS = 5 * 60
 
 
 class WorkerHeartbeat:
@@ -13,6 +14,13 @@ class WorkerHeartbeat:
         self.client = client
         self.headers = {"X-Hivelane-Worker-URL": url, "X-Hivelane-Worker-Key": key}
         self.ready = threading.Event()
+        self._interrupted = threading.Event()
+        self.interval = INTERVAL
+
+    def reset(self):
+        # A newly verified receiver must not inherit the previous hourly wait.
+        self.ready.clear()
+        self._interrupted.set()
 
     def observe(self, status):
         # Older Platforms and non-webhook connections need no background calls.
@@ -24,7 +32,7 @@ class WorkerHeartbeat:
         ):
             self.ready.set()
         else:
-            self.ready.clear()
+            self.reset()
 
     def renew(self):
         if self.ready.is_set():
@@ -37,12 +45,16 @@ class WorkerHeartbeat:
                 if not isinstance(result, dict) or result.get("accepted") is not True:
                     raise RuntimeError("Lease not renewed")
                 interval = result.get("interval_seconds")
-                if type(interval) is int and 1 <= interval <= INTERVAL:
-                    return interval
+                self.interval = (
+                    interval
+                    if type(interval) is int and 1 <= interval <= INTERVAL
+                    else INTERVAL
+                )
+                return self.interval
             except (OSError, RuntimeError, KeyError, ValueError):
                 # Never print the transport exception, headers or webhook URL.
                 print("Worker heartbeat failed. Check the connection.", file=sys.stderr)
-        return INTERVAL
+        return min(RETRY_SECONDS, self.interval)
 
     @contextmanager
     def listening(
@@ -58,14 +70,14 @@ class WorkerHeartbeat:
                 # Check setup only after a local wake, never the inbox.
                 wake.wait()
             if verify_after_wake or retry_status or proof is not None:
-                delay = INTERVAL if retry_status else 0
+                delay = RETRY_SECONDS if retry_status else 0
                 pending = iter((1, 5, 30))
-                while not stopped.wait(delay) and serving() and not self.ready.is_set():
+                while not self.ready.wait(delay) and not stopped.is_set() and serving():
                     try:
                         status = self.client.call("worker_request_status")
                     except (OSError, RuntimeError):
                         # A transport outage must not force re-registration.
-                        delay = INTERVAL
+                        delay = RETRY_SECONDS
                         continue
                     except (KeyError, ValueError):
                         break
@@ -86,13 +98,14 @@ class WorkerHeartbeat:
                         "accepted",
                     ):
                         break
-                    delay = next(pending, INTERVAL)
+                    delay = next(pending, RETRY_SECONDS)
             while not stopped.is_set():
                 self.ready.wait()
+                self._interrupted.clear()
                 if stopped.is_set() or not serving():
                     return
-                if stopped.wait(self.renew()):
-                    return
+                if self.ready.is_set():
+                    self._interrupted.wait(self.renew())
 
         thread = threading.Thread(target=run, name="worker-heartbeat", daemon=True)
         thread.start()
@@ -101,6 +114,7 @@ class WorkerHeartbeat:
         finally:
             stopped.set()
             wake.set()
+            self._interrupted.set()
             self.ready.set()  # Release the wait for first verification.
             thread.join(timeout=1)
             self.ready.clear()
