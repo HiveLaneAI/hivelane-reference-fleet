@@ -18,7 +18,7 @@ jobs:
         run: |
           uv run --frozen python -I -c "from hivelane_worker.heartbeat import WorkerHeartbeat"
           uv run --frozen python -I -m hivelane_worker.hosted --help
-      - name: Check Worker heartbeat, webhook delivery, reply kinds, hosted turns and owner setup
+      - name: Check Worker heartbeat, webhook delivery, reply kinds, hosted readiness, turns and owner setup
         run: uv run --frozen python -m unittest -v
       - name: Verify the Crew tool loop with real sandbox containers
         run: |

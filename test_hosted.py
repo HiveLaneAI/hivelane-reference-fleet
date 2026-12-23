@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import socket
 import tempfile
 import threading
 import unittest
@@ -87,13 +88,109 @@ class HostedTests(unittest.TestCase):
             read_key(path)
         path.chmod(0o600)
         self.assertEqual(read_key(path), KEY)
-        for route in ("turn", "assign"):
+        for route in ("turn", "assign", "readiness"):
             self.assertEqual(
                 post(self.port, route, {"skill": SKILL}, "invalid")[0], 401
             )
         for data in ({"skill_id": SKILL_ID, "skill": SKILL}, {"skill_id": "../danger"}):
             self.assertEqual(post(self.port, "assign", data)[0], 400)
         self.execute.assert_not_called()
+
+    def test_readiness_checks_exact_persisted_assignments_without_turns(self):
+        worker = self.assign()
+        other = str(uuid4())
+        other_worker = self.assign(other)
+        unknown = str(uuid4())
+        requests = {
+            "assignments": [
+                {"skill_id": SKILL_ID, "worker_id": worker},
+                {"skill_id": other, "worker_id": worker},
+                {"skill_id": unknown, "worker_id": other_worker},
+            ]
+        }
+        restarted = Fleet(self.state, self.execute, ready=lambda: True)
+        before = restarted.db.read_bytes()
+        with running(make_server(0, KEY, restarted)) as port, restarted.lock:
+            for _ in range(2):
+                self.assertEqual(
+                    post(port, "readiness", requests), (200, {"ready": [SKILL_ID]})
+                )
+            restarted.ready = lambda: False
+            self.assertEqual(post(port, "readiness", requests), (200, {"ready": []}))
+        self.assertEqual(restarted.db.read_bytes(), before)
+        self.assertEqual(restarted.recent, {})
+        self.execute.assert_not_called()
+
+    def test_readiness_limits_and_validation(self):
+        assignment = {"skill_id": SKILL_ID, "worker_id": self.assign()}
+        check = Mock(return_value=True)
+        self.fleet.ready = check
+        batch = [assignment | {"skill_id": str(uuid4())} for _ in range(127)]
+        for request in (
+            {
+                "assignments": [
+                    assignment,
+                    *batch,
+                    assignment | {"skill_id": str(uuid4())},
+                ]
+            },
+            {"assignments": [assignment, assignment]},
+            {"assignments": "not a list"},
+            {"assignments": [None]},
+            {"assignments": [assignment | {"skill_id": "invalid"}]},
+            {"assignments": [assignment | {"worker_id": None}]},
+            {"assignments": [assignment | {"skill": SKILL}]},
+            {"assignments": [assignment], "model_port": 1},
+        ):
+            self.assertEqual(post(self.port, "readiness", request), (400, {}))
+        check.assert_not_called()
+        self.assertEqual(
+            post(self.port, "readiness", {"assignments": [assignment, *batch]}),
+            (200, {"ready": [SKILL_ID]}),
+        )
+        check.assert_called_once_with()
+        self.execute.assert_not_called()
+
+    def test_readiness_checks_configured_loopback_model_without_sending_bytes(self):
+        assignment = {"skill_id": SKILL_ID, "worker_id": self.assign()}
+        request = {"assignments": [assignment]}
+        model = self.enterContext(socket.socket())
+        model.bind(("127.0.0.1", 0))
+        model.settimeout(1)
+        port = model.getsockname()[1]
+        with (
+            patch(
+                "sys.argv",
+                [
+                    "hosted",
+                    "--state",
+                    str(self.state),
+                    "--bearer-file",
+                    "key",
+                    "--model-port",
+                    str(port),
+                    "--port",
+                    "18864" if port != 18864 else "18865",
+                ],
+            ),
+            patch.object(hosted, "read_key", return_value=KEY),
+            patch.object(hosted, "make_server") as server,
+            patch.object(hosted.subprocess, "run") as process,
+        ):
+            hosted.main()
+            fleet = server.call_args.args[2]
+            self.assertEqual(fleet.dispatch("readiness", request), (200, {"ready": []}))
+            model.listen()
+            self.assertEqual(
+                fleet.dispatch("readiness", request), (200, {"ready": [SKILL_ID]})
+            )
+            with model.accept()[0] as peer:
+                peer.settimeout(1)
+                self.assertEqual(peer.recv(1), b"")
+            self.assertFalse(
+                hosted.kiro_ready(self.state, port, socket_path="/missing/socket")
+            )
+            process.assert_not_called()
 
     def test_socket_startup_probes_the_configured_path_and_never_uses_docker(self):
         def probe(peer):

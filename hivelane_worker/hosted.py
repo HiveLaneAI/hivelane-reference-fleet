@@ -3,10 +3,12 @@
 import argparse
 import hashlib
 import hmac
+import importlib.util
 import json
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import stat
 import subprocess
@@ -122,6 +124,27 @@ def docker_environment():
     }
 
 
+def kiro_ready(state, port, image=None, socket_path=None):
+    """Check local prerequisites without starting Crew or sending model input."""
+    if (
+        not TURN_SCRIPT.is_file()
+        or not os.access(TURN_SCRIPT, os.R_OK)
+        or not os.access(sys.executable, os.X_OK)
+        or not os.access(state, os.W_OK | os.X_OK)
+        or importlib.util.find_spec("kiro_crew") is None
+    ):
+        return False
+    try:
+        if image:
+            docker_environment()
+        if socket_path and not Path(socket_path).is_socket():
+            return False
+        with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
 def run_kiro(data, state, port, image=None, socket_path=None):
     if image is not None and socket_path is not None:
         raise ValueError("Choose a single Python executor")
@@ -178,7 +201,7 @@ def run_kiro(data, state, port, image=None, socket_path=None):
 class Fleet:
     """Stable assignments. SQLite stores routing IDs only, never prompts or outputs."""
 
-    def __init__(self, state, execute, *, python_enabled=False):
+    def __init__(self, state, execute, *, python_enabled=False, ready=None):
         state.mkdir(parents=True, mode=0o700, exist_ok=True)
         info = state.lstat()
         if (
@@ -189,6 +212,7 @@ class Fleet:
             raise ValueError("Use a dedicated private state directory")
         self.db = state / "workers.sqlite3"
         self.execute = execute
+        self.ready = ready
         self.python_enabled = python_enabled
         self.lock = threading.Lock()
         self.cache_lock = threading.Lock()
@@ -199,7 +223,43 @@ class Fleet:
                 CREATE TABLE IF NOT EXISTS turns(turn TEXT PRIMARY KEY, worker TEXT NOT NULL);
             """)
 
+    def readiness(self, data):
+        # Never allocate a replacement, take an inference slot, or write a turn.
+        if not isinstance(data, dict) or set(data) != {"assignments"}:
+            return 400, {}
+        rows = data["assignments"]
+        if not isinstance(rows, list) or len(rows) > 128:
+            return 400, {}
+        requested = {}
+        for row in rows:
+            if (
+                not isinstance(row, dict)
+                or set(row) != {"skill_id", "worker_id"}
+                or not identifier(row["skill_id"])
+                or row["skill_id"] in requested
+                or not isinstance(row["worker_id"], str)
+                or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", row["worker_id"])
+            ):
+                return 400, {}
+            requested[row["skill_id"]] = row["worker_id"]
+        if not requested:
+            return 200, {"ready": []}
+        uri = self.db.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db:
+            found = dict(
+                db.execute(
+                    "SELECT skill,worker FROM workers WHERE skill IN (SELECT value FROM json_each(?))",
+                    (json.dumps(list(requested)),),
+                )
+            )
+        valid = [s for s, w in requested.items() if found.get(s) == w]
+        if valid and (self.ready is None or not self.ready()):
+            valid = []
+        return 200, {"ready": valid}
+
     def dispatch(self, route, data):
+        if route == "readiness":
+            return self.readiness(data)
         if not isinstance(data, dict) or not identifier(data.get("skill_id")):
             return 400, {}
         skill = data["skill_id"]
@@ -277,7 +337,7 @@ class Fleet:
 
 def make_server(port, key, fleet):
     expected = ("Bearer " + key).encode("ascii")
-    routes = {"/v1/hosted/assign": "assign", "/v1/hosted/turn": "turn"}
+    routes = {f"/v1/hosted/{name}": name for name in ("assign", "turn", "readiness")}
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 5
@@ -379,6 +439,7 @@ def main():
         args.state,
         lambda data: run_kiro(data, args.state, args.model_port, image, socket_path),
         python_enabled=python_enabled,
+        ready=lambda: kiro_ready(args.state, args.model_port, image, socket_path),
     )
     with make_server(args.port, key, fleet) as server:
         server.serve_forever()
