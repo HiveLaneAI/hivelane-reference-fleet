@@ -8,6 +8,7 @@ import threading
 import time
 from contextlib import closing
 
+from .heartbeat import WorkerHeartbeat
 from .model import typed_reply
 from .receiver import connect, initialize, receiver
 
@@ -167,12 +168,20 @@ def serve(client, agent_id, state, port, turn):
         http = threading.Thread(target=server.serve_forever, daemon=True)
         http.start()
         try:
-            client.setup(os.environ["HIVELANE_WEBHOOK_URL"], key)
-            while True:
-                wake.clear()
-                while process_wake(client, agent_id, db, state, turn):
-                    pass
-                wake.wait(15)  # Retry only events already received over HTTP.
+            url = os.environ["HIVELANE_WEBHOOK_URL"]
+            status = client.setup(url, key)
+            heartbeat = WorkerHeartbeat(client, url, key)
+            heartbeat.observe(status)
+            with heartbeat.listening(
+                http.is_alive, verify_after_wake=not status.get("communication_ready")
+            ) as processed:
+                while True:
+                    wake.clear()
+                    while process_wake(
+                        client, agent_id, db, state, turn, acknowledge_check=True
+                    ):
+                        processed()
+                    wake.wait(15)  # Retry only events already received over HTTP.
         finally:
             server.shutdown()
             http.join()

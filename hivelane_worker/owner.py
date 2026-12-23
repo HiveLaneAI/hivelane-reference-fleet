@@ -8,6 +8,7 @@ from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .heartbeat import WorkerHeartbeat
 from .receiver import connect, enqueue, initialize, routed_receiver
 from .runtime import process_wake
 from .session import WorkerSession, locked, write_private
@@ -56,6 +57,9 @@ class OwnerHost:
                 }
                 write_private(path, saved)
             self.keys = saved["keys"]
+        self.heartbeat = WorkerHeartbeat(
+            self.session, f"{self.base}/worker", self.keys["worker"]
+        )
 
     def identity(self):
         identity = self.session.call("identity")
@@ -68,6 +72,7 @@ class OwnerHost:
                 "This host accepts only its operator-configured Hivelane MCP URL"
             )
         if renew or not self.session.path.exists():
+            self.heartbeat.ready.clear()
             self.session.authorize(approve, scopes=SCOPES, open_browser=open_browser)
         return self.identity()
 
@@ -103,6 +108,7 @@ class OwnerHost:
         identity = self.identity()
         purpose = identity["setup_purpose"]
         ready = {}
+        worker_status = {}
         for role, (_, status_tool) in CHANNELS.items():
             if purpose in (role, "both"):
                 data = self.session.call(status_tool)
@@ -117,12 +123,15 @@ class OwnerHost:
                     and proof.exists()
                     and json.loads(proof.read_text()) == check
                 )
+                if role == "worker" and local:
+                    worker_status = data
                 ready[role] = {
                     "ready": local,
                     "state": "verify_this_receiver"
                     if verified and not local
                     else delivery.get("state"),
                 }
+        self.heartbeat.observe(worker_status)
         return {**identity, "routines": ready}
 
     def database(self, role):
@@ -163,7 +172,10 @@ class OwnerHost:
                                 pass
                             signal.wait(2)
 
-                handlers.append((threading.Thread(target=drain, daemon=True), signal))
+                handler = threading.Thread(target=drain, daemon=True)
+                if role == "worker":
+                    worker = handler
+                handlers.append((handler, signal))
             server = stack.enter_context(
                 routed_receiver(
                     str(port) if isinstance(port, Path) else ("127.0.0.1", port), routes
@@ -174,11 +186,24 @@ class OwnerHost:
             for handler, _ in handlers:
                 handler.start()
             try:
-                yield (
-                    server.server_address
-                    if isinstance(port, Path)
-                    else server.server_port
-                )
+                # Reopening a verified listener must not register another route
+                # or trigger a new model turn. A first connection starts unarmed.
+                if (
+                    self.session.path.exists()
+                    and (self.directory / "worker-verification.json").exists()
+                ):
+                    try:
+                        self.status()
+                    except (OSError, RuntimeError, KeyError, ValueError):
+                        self.heartbeat.ready.clear()
+                with self.heartbeat.listening(
+                    lambda: http.is_alive() and worker.is_alive()
+                ):
+                    yield (
+                        server.server_address
+                        if isinstance(port, Path)
+                        else server.server_port
+                    )
             finally:
                 server.shutdown()
                 http.join()

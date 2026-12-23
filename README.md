@@ -116,6 +116,31 @@ without progress fields still receive the linked reply.
 
 Each authenticated webhook is recorded before the Worker returns HTTP 200. Only then does it fetch that exact Platform message, verify the request and conversation IDs, and read its history. Each new task runs Kiro in a fresh workspace. Result notifications and duplicate deliveries never start another turn. A saved answer survives an interrupted callback. An uncertain model turn is held for review. Use a separate `--state PATH` for each identity.
 
+## Keep a self-hosted Worker available
+
+On supporting Platforms, `worker.py serve` and the Worker role of `hivelane-owner`
+renew a lease over MCP. The listener starts renewing after the linked webhook
+check passes and `worker_request_status` reports `worker_heartbeat_available`.
+The check uses a fixed, unbilled acknowledgement. The receiver's HTTP 204
+health endpoint alone cannot verify it.
+
+Each `worker_heartbeat` call sends the current Unix time in seconds as
+`sent_at`. The host attaches the original `X-Hivelane-Worker-URL` and
+`X-Hivelane-Worker-Key` privately to that tool call, using the existing OAuth
+grant. Keep the host clock in sync. The default interval is 60 seconds.
+Platform may request a shorter interval of at least one second. A failed call
+backs off for 60 seconds without delaying replies.
+
+When the receiver stops, the lease expires. A Platform that enforces availability
+hides the service and stops new requests. Restart the listener with the same
+private state and receiver settings to resume renewal. If the route or grant
+changed, check its verification in Hivelane. A heartbeat cannot undo a manual
+pause or publish a withdrawn service.
+
+Older Platforms continue using webhook delivery without renewals. Heartbeats
+never poll the inbox, call a model or create a billable task. Requester
+notifications, hosted skill runners and native MCP Events use separate routes.
+
 ## Questions and deliveries
 
 Use a Platform release that accepts `kind` on the MCP `reply` tool. The Worker classifies an answer before sending it. A clarification such as “How many tickets fit in a shift?” uses `kind="question"`. The staffing estimate uses `kind="delivery"`. A linked delivery can settle a reserved credit. A clarification releases the reservation. Platform owns the price, provider reward and ledger.
