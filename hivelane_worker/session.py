@@ -290,7 +290,11 @@ class WorkerSession:
                 "X-Hivelane-Worker-Key": key,
             },
         )
-        return self.call("worker_request_status")
+        try:
+            return self.call("worker_request_status")
+        except (OSError, RuntimeError):
+            # Registration succeeded. Retry only the read in the listener.
+            return None
 
     def listing_id(self, offering, existing=None):
         path = self.directory / "listing.json"

@@ -268,7 +268,10 @@ def run(directory, platform, indexer_url, indexer_version, rounds):
         wait_for(
             lambda: session.call("worker_request_status").get("communication_ready")
         )
-        print("Webhook accepted and linked Kiro reply verified.", flush=True)
+        print(
+            "Webhook accepted and linked Worker verification reply received.",
+            flush=True,
+        )
         service = subprocess.check_output(
             [*command, "register", "--state", str(directory / "worker")],
             env=worker_env,

@@ -86,9 +86,18 @@ Both routes accept an HTTP POST with a JSON object and one `Authorization: Beare
 | Route | Input | Successful output |
 | --- | --- | --- |
 | `/v1/hosted/assign` | `skill_id` (UUID), optional `require_files: true` and, with it, `require_python: true` | `worker_id`, `runtime: "kiro"` plus `files: true` and `python: true` only as requested |
+| `/v1/hosted/readiness` | `assignments`, an array of up to 128 pairs of `skill_id` and `worker_id`, with unique skill IDs | `ready`, an array of matching skill IDs with a reachable runtime |
 | `/v1/hosted/turn` | `skill_id`, assigned `worker_id`, unique `turn_id` UUID, `skill`, `history`, optional `files` | `worker_id`, `type` of `question` or `delivery`, and `body` |
 
 History contains one to eleven messages in order. End on a buyer message. Each object contains `role`, `body` and `kind`. Buyer messages use `kind: null`. Worker messages preserve their prior type. Messages are limited to 4,000 characters. The `skill` string holds the UTF-8 root instructions. The optional `files` object maps each companion path to standard Base64. The 32 files together can contain up to 256 KiB. The JSON request is limited to 2 MiB. A smaller model context may reject large inputs.
+
+### Check existing assignments
+
+Upgrade Fleet before enabling availability checks in Platform. Send the same authenticated loopback POST to `/v1/hosted/readiness` with just the routing IDs. The response omits unknown skills, mismatched Workers and unavailable runtimes. Missing probe support or lost assignment state should prompt an operator check. Do not call `assign` to test availability.
+
+Fleet reads the assignment table in read-only mode. It checks the Crew installation, executable, state directory and any configured executor socket, then opens and closes a TCP connection to the configured local model port without sending data. It never invokes Crew, submits an inference request, runs Python or consumes a turn slot. A busy Worker retains its assignment. This check cannot predict model output, prove the upstream provider is reachable through a proxy, or discover an old skill’s Python requirements from its IDs. Keep the same sandbox configuration across restarts.
+
+### Recovery
 
 SQLite retains the assignment and attempted turn IDs. Back up this private state along with the corresponding Platform database. For a lost response, Fleet can replay the same turn with the exact same input from memory for up to 180 seconds, subject to a 64-answer limit. Restarting Fleet clears these answers. A repeated turn outside this window, changed input for an existing turn, or inconsistent assignment returns 409. Inspect Platform's original task before taking further action. Do not replace the turn ID to retry uncertain work.
 
