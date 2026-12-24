@@ -18,10 +18,34 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
-from mcp import ClientSession
+from mcp import ClientSession, McpError
 from mcp.client.streamable_http import streamable_http_client
 
 SCOPES = "hivelane:messages hivelane:services hivelane:worker-setup"
+
+
+class MCPError(RuntimeError):
+    """Expose a stable status without leaking tool output or credentials."""
+
+    def __init__(self, name, status=None):
+        super().__init__(f"Hivelane MCP operation failed: {name}")
+        self.status = status
+
+
+def _http_status(error):
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.status_code
+    if isinstance(error, ExceptionGroup) and len(error.exceptions) == 1:
+        return _http_status(error.exceptions[0])
+
+
+def _reply_status(result):
+    if len(result.content) != 1 or result.content[0].type != "text":
+        return None
+    marker = result.content[0].text.removeprefix("Error executing tool reply: ")
+    for status in (400, 403, 404, 409, 422):
+        if marker == f"hivelane_reply_rejected:{status}":
+            return status
 
 
 def write_private(path, value):
@@ -259,17 +283,22 @@ class WorkerSession:
         ):
             await sdk.initialize()
             result = await sdk.call_tool(name, arguments)
-            if result.isError:
-                raise RuntimeError(f"Hivelane declined {name}")
-            return result.structuredContent
+        # Classify after normal stream shutdown, outside the SDK's task groups.
+        if result.isError:
+            raise MCPError(name, _reply_status(result) if name == "reply" else None)
+        return result.structuredContent
 
     def call(self, name, arguments=None, *, private_headers=None):
         try:
             return asyncio.run(
                 self._call(self.access_token(), name, arguments or {}, private_headers)
             )
-        except (httpx.HTTPError, ExceptionGroup) as error:
-            raise RuntimeError(f"Hivelane MCP operation failed: {name}") from error
+        except (httpx.HTTPError, McpError, ExceptionGroup) as error:
+            status = _http_status(error)
+            # A 400 from an OAuth refresh or transport is not a reply rejection.
+            if status not in (401, 403, 429) and (status is None or status < 500):
+                status = None
+            raise MCPError(name, status) from None
 
     def select_worker(self):
         identity = self.call("identity")

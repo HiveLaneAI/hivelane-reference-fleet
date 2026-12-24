@@ -281,3 +281,145 @@ class WebhookWorker(unittest.TestCase):
             )
         with self.assertRaisesRegex(RuntimeError, "separate state"):
             initialize(self.path, self.api.base_url, "another-agent")
+
+
+class ReplyRecovery(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import Mock
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "events.sqlite3"
+        self.api = Inbox()
+        self.api.posts = []
+        self.api.results = []
+        self.turn = Mock(return_value={"type": "delivery", "body": "4 shifts"})
+        call = self.api.call
+
+        def respond(name, body):
+            if name != "reply":
+                return call(name, body)
+            self.api.requests.append("reply")
+            self.api.posts.append(body)
+            result = self.api.results.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        self.api.call = respond
+        initialize(self.path, self.api.base_url, "worker")
+        self.event = {
+            "type": "message.created",
+            "request_id": "event",
+            "conversation_id": "thread",
+            "message_id": 1,
+        }
+        self.assertEqual(enqueue(self.path, self.event), 200)
+
+    def step(self, expected=True):
+        initialize(self.path, self.api.base_url, "worker")
+        self.assertEqual(enqueue(self.path, self.event), 200)
+        with closing(connect(self.path)) as db:
+            with db:
+                db.execute("UPDATE wakes SET due=0")
+            self.assertEqual(
+                process_wake(self.api, "worker", db, None, self.turn), expected
+            )
+            return dict(db.execute("SELECT * FROM wakes").fetchone())
+
+    def test_definite_rejection_rechecks_before_releasing_and_never_resends(self):
+        from hivelane_worker.session import MCPError
+
+        self.api.results = [MCPError("reply", 422)]
+        self.api.fail_report = True
+        self.step()
+        self.api.fail_report = False
+        self.step()
+        row = self.step(False)
+        self.assertEqual(row["state"], "review")
+        self.assertEqual((row["answer"], row["answer_kind"]), ("4 shifts", "delivery"))
+        self.assertEqual(row["last_error"], "reply_422")
+        self.assertEqual(len(self.api.posts), 1)
+        self.assertEqual(self.api.requests[-4:], ["inbox", "report_progress"] * 2)
+        self.assertEqual(self.api.progress[-1]["reason"], "worker_error")
+        self.turn.assert_called_once()
+
+    def test_missing_ack_reconciles_completion_without_another_write(self):
+        self.api.results = [None]
+        self.step()
+        self.api.message.update(delivery_status="replied")
+        self.assertEqual(self.step()["state"], "done")
+        self.step(False)
+        self.assertEqual(len(self.api.posts), 1)
+        self.assertEqual(self.api.requests[-1], "inbox")
+        self.assertEqual(len(self.api.progress), 1)
+        self.turn.assert_called_once()
+
+    def test_retries_same_payload_with_finite_budget_despite_restarts(self):
+        from hivelane_worker.session import MCPError
+
+        self.api.results = [
+            MCPError("reply", 429),
+            MCPError("reply", 503),
+            ConnectionError(),
+        ]
+        for code in ("reply_429", "reply_503", "reply_unconfirmed"):
+            row = self.step()
+            self.assertEqual(row["last_error"], code)
+            self.assertGreater(row["due"], 0)
+        self.assertEqual(self.step()["state"], "review")
+        self.step(False)
+        self.assertEqual(self.api.progress[-1]["status"], "failed")
+        self.assertEqual(self.api.posts, [self.api.posts[0]] * 3)
+        self.turn.assert_called_once()
+
+    def test_permission_loss_requires_review_without_more_writes(self):
+        from hivelane_worker.session import MCPError
+
+        self.api.results = [MCPError("reply", 403)]
+        row = self.step()
+        self.assertEqual((row["state"], row["last_error"]), ("review", "reply_403"))
+        self.step(False)
+        self.assertEqual(len(self.api.progress), 1)
+
+    def test_closed_request_and_retry_after_missing_ack_cannot_deliver(self):
+        self.api.results = [{"received": False}]
+        self.step()
+        self.api.message.update(delivery_status="expired")
+        row = self.step()
+        self.assertEqual(row["state"], "review")
+        self.step(False)
+        self.assertEqual(len(self.api.posts), 1)
+        self.assertEqual(len(self.api.progress), 1)
+
+    def test_failed_status_reporting_is_bounded_as_well(self):
+        from hivelane_worker.session import MCPError
+
+        self.api.results = [MCPError("reply", 422)]
+        self.api.fail_report = True
+        for _ in range(3):
+            self.step()
+        row = self.step(False)
+        self.assertEqual(row["state"], "review")
+        self.assertEqual(
+            [value["status"] for value in self.api.progress],
+            ["running"] + ["failed"] * 3,
+        )
+        self.assertEqual(len(self.api.posts), 1)
+        self.turn.assert_called_once()
+
+    def test_missing_request_after_rejection_does_not_release_another_hold(self):
+        from hivelane_worker.session import MCPError
+
+        def cancel(name, body):
+            if name == "reply":
+                self.api.message.update(request_id="another", conversation_id="other")
+                raise MCPError("reply", 409)
+            return prior(name, body)
+
+        prior = self.api.call
+        self.api.call = cancel
+        self.assertEqual(self.step()["state"], "review")
+        self.step(False)
+        self.assertEqual(len(self.api.progress), 1)
+        self.turn.assert_called_once()

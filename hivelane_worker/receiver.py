@@ -30,14 +30,21 @@ def initialize(path, origin, agent):
         db.execute("""CREATE TABLE IF NOT EXISTS wakes (
             request_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, message_id INTEGER NOT NULL,
             state TEXT NOT NULL DEFAULT 'queued', answer TEXT, due REAL NOT NULL DEFAULT 0,
-            answer_kind TEXT)""")
-        if "answer_kind" not in {
-            row["name"] for row in db.execute("PRAGMA table_info(wakes)")
-        }:
+            answer_kind TEXT, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT)""")
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(wakes)")}
+        if "answer_kind" not in columns:
             # Do not reinterpret saved replies as billable results.
             db.execute("ALTER TABLE wakes ADD COLUMN answer_kind TEXT")
+        if "attempts" not in columns:
+            db.execute(
+                "ALTER TABLE wakes ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0"
+            )
+        if "last_error" not in columns:
+            db.execute("ALTER TABLE wakes ADD COLUMN last_error TEXT")
         # A crash during a model call can leave its outcome unknown.
-        db.execute("UPDATE wakes SET state='interrupted',due=0 WHERE state='running'")
+        db.execute(
+            "UPDATE wakes SET state='interrupted',due=0,attempts=0 WHERE state='running'"
+        )
 
 
 def routing_ids(payload):
