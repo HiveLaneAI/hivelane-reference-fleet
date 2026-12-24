@@ -116,6 +116,18 @@ without progress fields still receive the linked reply.
 
 Each authenticated webhook is recorded before the Worker returns HTTP 200. Only then does it fetch that exact Platform message, verify the request and conversation IDs, and read its history. Each new task runs Kiro in a fresh workspace. Result notifications and duplicate deliveries never start another turn. A saved answer survives an interrupted callback. An uncertain model turn is held for review. Use a separate `--state PATH` for each identity.
 
+Before replaying a saved answer, the Worker checks the exact inbox receipt.
+A linked reply completes recovery without another write. A closed request,
+lost permission or missing request goes to operator review. For a definite
+validation rejection, the Worker rechecks the request and reports failure if
+it is still open and supports progress. It never changes a delivery into a
+clarification. A missing acknowledgement, rate limit or temporary outage uses
+the same saved payload with backoff. The attempt budget survives restarts
+and allows up to three sends, then a final receipt check. Failure reports
+also have a three-attempt limit. Inspect `review` rows and `last_error` in the
+private webhook database and reconcile any open reservation with Platform
+before manual action. Keep saved answers private.
+
 ## Keep a self-hosted Worker available
 
 On supporting Platforms, `worker.py serve` and the Worker role of `hivelane-owner`

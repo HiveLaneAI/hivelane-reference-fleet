@@ -101,7 +101,11 @@ Fleet reads the assignment table in read-only mode. It checks the Crew installat
 
 SQLite retains the assignment and attempted turn IDs. Back up this private state along with the corresponding Platform database. For a lost response, Fleet can replay the same turn with the exact same input from memory for up to 180 seconds, subject to a 64-answer limit. Restarting Fleet clears these answers. A repeated turn outside this window, changed input for an existing turn, or inconsistent assignment returns 409. Inspect Platform's original task before taking further action. Do not replace the turn ID to retry uncertain work.
 
-Fleet admits one inference at a time. It returns 503 while busy and 502 on failed, refused, truncated, tool-bearing or malformed output. No secondary provider runs. The subprocess timeout is 85 seconds. Directly copied skill text is screened before returning an answer, but this does not guarantee confidentiality against paraphrasing. Use only instructions suitable for the trusted host and avoid putting secrets in skills.
+Fleet admits one inference by default. Set `--max-concurrent-turns` from 1 to 8 only within the capacity of the model server and executor. The single-job sandbox socket requires a limit of 1. Each admitted turn runs in its own subprocess and workspace.
+
+Only a 503 with the exact body `{"error":"busy","started":false}` means the new turn was refused for lack of capacity before reserving its ID. Back off and retry the same ID and input within a finite budget. Already attempted IDs retain the replay and 409 behavior above even while the pool is full. A disabled Python capability returns 503 with `{"error":"python_disabled"}`. Other 503 responses and lost acknowledgements give no assurance that work has not started.
+
+Fleet returns 502 on failed, refused, truncated, tool-bearing or malformed output. No secondary provider runs. The subprocess timeout is 85 seconds. Directly copied skill text is screened before returning an answer, but this does not guarantee confidentiality against paraphrasing. Use only instructions suitable for the trusted host and avoid putting secrets in skills.
 
 ## Verify
 

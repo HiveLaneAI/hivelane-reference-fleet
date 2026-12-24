@@ -16,7 +16,7 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import closing
+from contextlib import ExitStack, closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -201,7 +201,17 @@ def run_kiro(data, state, port, image=None, socket_path=None):
 class Fleet:
     """Stable assignments. SQLite stores routing IDs only, never prompts or outputs."""
 
-    def __init__(self, state, execute, *, python_enabled=False, ready=None):
+    def __init__(
+        self,
+        state,
+        execute,
+        *,
+        python_enabled=False,
+        ready=None,
+        max_concurrent_turns=1,
+    ):
+        if type(max_concurrent_turns) is not int or not 1 <= max_concurrent_turns <= 8:
+            raise ValueError("Set max_concurrent_turns to an integer from 1 to 8")
         state.mkdir(parents=True, mode=0o700, exist_ok=True)
         info = state.lstat()
         if (
@@ -214,7 +224,7 @@ class Fleet:
         self.execute = execute
         self.ready = ready
         self.python_enabled = python_enabled
-        self.lock = threading.Lock()
+        self.lock = threading.BoundedSemaphore(max_concurrent_turns)
         self.cache_lock = threading.Lock()
         self.recent = {}
         with closing(sqlite3.connect(self.db)) as db:
@@ -272,7 +282,7 @@ class Fleet:
             if set(data) != {"skill_id", *("require_" + k for k in capabilities)}:
                 return 400, {}
             if "python" in capabilities and not self.python_enabled:
-                return 503, {}
+                return 503, {"error": "python_disabled"}
             with closing(sqlite3.connect(self.db, timeout=2)) as db, db:
                 db.execute(
                     "INSERT OR IGNORE INTO workers VALUES (?,?)",
@@ -289,35 +299,36 @@ class Fleet:
         except ValueError:
             return 400, {}
         if not self.python_enabled and any(map(is_script, files)):
-            return 503, {}
-        if not self.lock.acquire(blocking=False):
-            return 503, {}
-        try:
-            return self.turn(data, files)
-        finally:
-            self.lock.release()
+            return 503, {"error": "python_disabled"}
+        with ExitStack() as slot:
+            return self.turn(data, files, slot)
 
-    def turn(self, data, files):
+    def turn(self, data, files, slot):
         worker, turn = data["worker_id"], data["turn_id"]
         fingerprint = hashlib.sha256(
             json.dumps(data, sort_keys=True, ensure_ascii=False).encode()
         ).digest()
         self.expire()
         with closing(sqlite3.connect(self.db, timeout=2)) as db, db:
+            # Serialize admission only. Even under load an attempted ID must
+            # never look like a new turn that is safe to schedule later.
+            db.execute("BEGIN IMMEDIATE")
             if not db.execute(
                 "SELECT 1 FROM workers WHERE skill=? AND worker=?",
                 (data["skill_id"], worker),
             ).fetchone():
                 return 409, {}
-            # Commit before invoking Crew. An uncertain turn is never re-executed.
-            if not db.execute(
-                "INSERT OR IGNORE INTO turns VALUES (?,?)", (turn, worker)
-            ).rowcount:
+            if db.execute("SELECT 1 FROM turns WHERE turn=?", (turn,)).fetchone():
                 with self.cache_lock:
                     saved = self.recent.get(turn)
                 if saved and saved[1] == fingerprint:
                     return 200, saved[2]
                 return 409, {}
+            if not self.lock.acquire(blocking=False):
+                return 503, {"error": "busy", "started": False}
+            slot.callback(self.lock.release)
+            # Commit before invoking Crew. An uncertain turn is never re-executed.
+            db.execute("INSERT INTO turns VALUES (?,?)", (turn, worker))
         try:
             reply = checked(self.execute(data), data["skill"], files)
         except (ValueError, RuntimeError, OSError, subprocess.SubprocessError):
@@ -405,6 +416,9 @@ def main():
     parser.add_argument("--bearer-file", type=Path, required=True)
     parser.add_argument("--port", type=int, default=18866)
     parser.add_argument("--model-port", type=int, default=18865)
+    parser.add_argument(
+        "--max-concurrent-turns", type=int, choices=range(1, 9), default=1
+    )
     executor = parser.add_mutually_exclusive_group()
     executor.add_argument(
         "--sandbox-image",
@@ -421,6 +435,8 @@ def main():
         or args.model_port == args.port
     ):
         parser.error("Choose distinct valid ports")
+    if args.sandbox_socket and args.max_concurrent_turns > 1:
+        parser.error("The single-job Python executor requires --max-concurrent-turns 1")
     os.umask(0o077)
     key = read_key(args.bearer_file)
     image, socket_path = args.sandbox_image, args.sandbox_socket
@@ -439,6 +455,7 @@ def main():
         args.state,
         lambda data: run_kiro(data, args.state, args.model_port, image, socket_path),
         python_enabled=python_enabled,
+        max_concurrent_turns=args.max_concurrent_turns,
         ready=lambda: kiro_ready(args.state, args.model_port, image, socket_path),
     )
     with make_server(args.port, key, fleet) as server:

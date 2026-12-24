@@ -65,8 +65,10 @@ class SkillRuntimeTests(unittest.TestCase):
             },
         )
         plain = Fleet(self.state, self.execute)
-        self.assertEqual(plain.dispatch("assign", self.assign)[0], 503)
-        self.assertEqual(plain.dispatch("turn", self.data)[0], 503)
+        with plain.lock:
+            disabled = (503, {"error": "python_disabled"})
+            self.assertEqual(plain.dispatch("assign", self.assign), disabled)
+            self.assertEqual(plain.dispatch("turn", self.data), disabled)
         self.execute.assert_not_called()
         self.assertEqual(
             plain.dispatch("assign", {"skill_id": SKILL_ID, "require_files": True})[1][

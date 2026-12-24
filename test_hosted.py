@@ -7,6 +7,7 @@ import socket
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -346,7 +347,10 @@ class HostedTests(unittest.TestCase):
         worker = self.assign()
         data = payload(worker)
         with self.fleet.lock:
-            self.assertEqual(post(self.port, "turn", data)[0], 503)
+            self.assertEqual(
+                post(self.port, "turn", data),
+                (503, {"error": "busy", "started": False}),
+            )
             self.assertEqual(self.assign(), worker)
             self.execute.assert_not_called()
         self.assertEqual(post(self.port, "turn", data)[0], 200)
@@ -355,6 +359,75 @@ class HostedTests(unittest.TestCase):
         self.assertEqual(self.fleet.recent, {})
         self.assertEqual(post(self.port, "turn", data)[0], 409)
         self.execute.assert_called_once()
+
+    def test_full_pool_distinguishes_busy_from_reserved_or_completed_turns(self):
+        worker = self.assign()
+        fleet = Fleet(self.state, self.execute, max_concurrent_turns=2)
+        first, second, pending = (payload(worker) for _ in range(3))
+        previous = payload(worker)
+        cached = fleet.dispatch("turn", previous)
+        ready = threading.Barrier(3, timeout=3)
+        finish = threading.Event()
+
+        def pause(_data):
+            ready.wait()
+            self.assertTrue(finish.wait(5))
+            return self.execute.return_value
+
+        self.execute.side_effect = pause
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            turns = [
+                pool.submit(fleet.dispatch, "turn", job) for job in (first, second)
+            ]
+            try:
+                ready.wait()
+                self.assertEqual(
+                    fleet.dispatch("turn", pending),
+                    (503, {"error": "busy", "started": False}),
+                )
+                self.assertEqual(fleet.dispatch("turn", previous), cached)
+                self.assertEqual(fleet.dispatch("turn", first), (409, {}))
+                self.assertEqual(
+                    fleet.dispatch("turn", pending | {"skill_id": str(uuid4())}),
+                    (409, {}),
+                )
+                restarted = Fleet(self.state, self.execute)
+                with restarted.lock:
+                    self.assertEqual(restarted.dispatch("turn", previous), (409, {}))
+                    self.assertEqual(restarted.dispatch("turn", second), (409, {}))
+            finally:
+                finish.set()
+            for turn in turns:
+                self.assertEqual(turn.result()[0], 200)
+        self.execute.side_effect = None
+        self.assertEqual(fleet.dispatch("turn", pending)[0], 200)
+        self.assertEqual(self.execute.call_count, 4)
+
+    def test_capacity_is_bounded_and_socket_executor_stays_serial(self):
+        for count in (0, 9, True, 1.5):
+            with self.subTest(count=count), self.assertRaises(ValueError):
+                Fleet(self.state, self.execute, max_concurrent_turns=count)
+        with (
+            patch(
+                "sys.argv",
+                [
+                    "hosted",
+                    "--state",
+                    str(self.state),
+                    "--bearer-file",
+                    "key",
+                    "--max-concurrent-turns",
+                    "2",
+                    "--sandbox-socket",
+                    "/run/example.sock",
+                ],
+            ),
+            patch("sys.stderr", new_callable=io.StringIO),
+            patch.object(hosted, "read_key") as key,
+            self.assertRaises(SystemExit),
+        ):
+            hosted.main()
+        key.assert_not_called()
 
     def test_kiro_crew_subprocess_and_follow_up_over_local_model_transport(self):
         requests = []
