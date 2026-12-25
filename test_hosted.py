@@ -38,14 +38,18 @@ def running(server):
             thread.join()
 
 
-def post(port, action, payload, key=KEY):
+def post(port, action, payload, key=KEY, *, headers=None):
     conn = HTTPConnection("127.0.0.1", port, timeout=12)
     try:
         conn.request(
             "POST",
             "/v1/hosted/" + action,
             json.dumps(payload).encode(),
-            {"Authorization": "Bearer " + key, "Content-Type": "application/json"},
+            {
+                "Authorization": "Bearer " + key,
+                "Content-Type": "application/json",
+                **(headers or {}),
+            },
         )
         response = conn.getresponse()
         return response.status, json.loads(response.read())
@@ -320,6 +324,10 @@ class HostedTests(unittest.TestCase):
         for invalid in (
             {"skill": "a" * 262145},
             {"turn_id": "not-a-uuid"},
+            {"turn_id": "A" * 8 + data["turn_id"][8:]},
+            {"turn_id": data["turn_id"] + "\r\nX-Other: value"},
+            {"turn_id": "a" * 36},
+            {"turn_id": None},
             {"history": []},
             {"history": [{"role": "worker", "body": "x", "kind": "delivery"}]},
             {"history": [{"role": "buyer", "body": "x", "kind": "delivery"}]},
@@ -431,6 +439,7 @@ class HostedTests(unittest.TestCase):
 
     def test_kiro_crew_subprocess_and_follow_up_over_local_model_transport(self):
         requests = []
+        turns = []
         answers = [
             {"type": "question", "body": "What is the per-shift capacity?"},
             {"type": "delivery", "body": "4 shifts and 3 unused slots."},
@@ -444,6 +453,7 @@ class HostedTests(unittest.TestCase):
                 requests.append(
                     (handler.path, handler.headers.get("Authorization"), body)
                 )
+                turns.append(handler.headers.get_all("X-Hivelane-Turn-Id"))
                 turn = len(requests)
                 response = {
                     "choices": [
@@ -473,9 +483,14 @@ class HostedTests(unittest.TestCase):
             self.execute.side_effect = lambda data: run_kiro(data, self.state, port)
             worker = self.assign()
             data = payload(worker)
-            first = post(self.port, "turn", data)
+            expected = [data["turn_id"]]
+            first = post(
+                self.port, "turn", data, headers={"X-Hivelane-Turn-Id": str(uuid4())}
+            )
             self.assertEqual(first, (200, {"worker_id": worker, **answers[0]}))
+            self.assertEqual(post(self.port, "turn", data), first)
             data["turn_id"] = str(uuid4())
+            expected.append(data["turn_id"])
             data["history"].extend(
                 [
                     {"role": "worker", "body": first[1]["body"], "kind": "question"},
@@ -487,8 +502,13 @@ class HostedTests(unittest.TestCase):
                 (200, {"worker_id": worker, **answers[1]}),
             )
             for _ in range(2):
-                self.assertEqual(post(self.port, "turn", payload(worker)), (502, {}))
+                invalid_reply = payload(worker)
+                expected.append(invalid_reply["turn_id"])
+                self.assertEqual(post(self.port, "turn", invalid_reply), (502, {}))
         self.assertEqual(len(requests), 4)
+        self.assertEqual(turns, [[turn_id] for turn_id in expected])
+        for turn_id in expected:
+            self.assertNotIn(turn_id, str(requests))
         endpoint, auth, request = requests[1]
         self.assertEqual(endpoint, "/v1/chat/completions")
         self.assertIsNone(auth)
