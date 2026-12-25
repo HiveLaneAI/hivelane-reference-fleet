@@ -19,12 +19,12 @@ import time
 from contextlib import ExitStack, closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 from .hosted_tools import MAX_STEPS
 from .model import typed_reply
 from .sandbox import SandboxError, execute
-from .skill_files import is_script, unique, unpack
+from .skill_files import identifier, is_script, unique, unpack
 
 MAX_WIRE = 2 * 1024 * 1024
 TURN_SCRIPT = Path(__file__).resolve().with_name("hosted_turn.py")
@@ -52,10 +52,6 @@ def valid_text(value, limit):
         and "\0" not in value
         and bool(value.encode("utf-8"))
     )
-
-
-def identifier(value):
-    return isinstance(value, str) and str(UUID(value)) == value
 
 
 def valid_turn(data):

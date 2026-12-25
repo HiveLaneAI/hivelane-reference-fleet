@@ -23,7 +23,7 @@ from hivelane_worker.hosted_tools import (
     exact_integer,
     generated_source,
 )
-from hivelane_worker.skill_files import unique, unpack
+from hivelane_worker.skill_files import identifier, unique, unpack
 
 SYSTEM = (
     "You are a hosted specialist. Apply the private skill below to this customer's task.\n"
@@ -52,7 +52,10 @@ SCHEMA = {
 class LocalModel(LLMProvider):
     """Crew's inference transport. No redirects, native function calls or secondary provider."""
 
-    def __init__(self, port, skill, history, tools=None):
+    def __init__(self, port, skill, history, tools=None, *, turn_id):
+        if not identifier(turn_id):
+            raise ValueError("Invalid hosted turn ID")
+        self.turn_id = turn_id
         self.port = port
         self.tools = tools
         self.steps = []
@@ -121,7 +124,10 @@ class LocalModel(LLMProvider):
                 "POST",
                 "/v1/chat/completions",
                 data,
-                {"Content-Type": "application/json"},
+                {
+                    "Content-Type": "application/json",
+                    "X-Hivelane-Turn-Id": self.turn_id,
+                },
             )
             response = conn.getresponse()
             raw = response.read(65537)
@@ -243,7 +249,13 @@ async def answer(request, port, image=None, socket_path=None):
         if files or image or socket_path
         else None
     )
-    provider = LocalModel(port, request["skill"], request["history"][:-1], tools)
+    provider = LocalModel(
+        port,
+        request["skill"],
+        request["history"][:-1],
+        tools,
+        turn_id=request["turn_id"],
+    )
     complete = []
     try:
         await provider.start()

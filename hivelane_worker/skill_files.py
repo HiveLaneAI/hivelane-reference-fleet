@@ -2,6 +2,17 @@
 
 import base64
 import unicodedata
+from uuid import UUID
+
+
+def identifier(value):
+    """Accept canonical lowercase UUIDs at both ends of the Crew subprocess."""
+    if not isinstance(value, str) or len(value) != 36:
+        return False
+    try:
+        return str(UUID(value)) == value
+    except ValueError:
+        return False
 
 
 def unique(items):

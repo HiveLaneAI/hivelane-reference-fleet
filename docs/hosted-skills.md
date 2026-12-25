@@ -91,6 +91,12 @@ Both routes accept an HTTP POST with a JSON object and one `Authorization: Beare
 
 History contains one to eleven messages in order. End on a buyer message. Each object contains `role`, `body` and `kind`. Buyer messages use `kind: null`. Worker messages preserve their prior type. Messages are limited to 4,000 characters. The `skill` string holds the UTF-8 root instructions. The optional `files` object maps each companion path to standard Base64. The 32 files together can contain up to 256 KiB. The JSON request is limited to 2 MiB. A smaller model context may reject large inputs.
 
+### Correlate hosted inference calls
+
+Each inference POST to the model on `127.0.0.1` carries one `X-Hivelane-Turn-Id` header. Its value is the authenticated Platform request's `turn_id` (a lowercase, hyphenated UUID of 36 characters). Fleet adds it only to the local transport headers. It stays out of the model input, tool arguments and customer reply. The model server can ignore it without configuration changes.
+
+When using a gateway, strip the header before forwarding to any upstream provider. Resolve the turn against trusted Platform records before attributing usage. The header alone grants no access. Give each inference call its own identifier, including calls after a reference lookup or Python step. They share the turn ID and can each consume tokens. Replaying a cached answer makes no inference call.
+
 ### Check existing assignments
 
 Upgrade Fleet before enabling availability checks in Platform. Send the same authenticated loopback POST to `/v1/hosted/readiness` with just the routing IDs. The response omits unknown skills, mismatched Workers and unavailable runtimes. Missing probe support or lost assignment state should prompt an operator check. Do not call `assign` to test availability.

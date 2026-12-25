@@ -118,12 +118,14 @@ class SkillRuntimeTests(unittest.TestCase):
 
     def infer(self, answers, image=None, files=BUNDLE, socket_path=None):
         self.prompts = []
+        turns = []
 
         def respond(handler):
             query = json.loads(
                 handler.rfile.read(int(handler.headers["Content-Length"]))
             )
             self.prompts.append(json.dumps(query))
+            turns.append(handler.headers.get_all("X-Hivelane-Turn-Id"))
             reply = answers[len(self.prompts) - 1]
             result = {
                 "choices": [
@@ -147,7 +149,11 @@ class SkillRuntimeTests(unittest.TestCase):
             self.execute.side_effect = lambda data: run_kiro(
                 data, self.state, port, image, socket_path
             )
-            return self.fleet.dispatch("turn", self.data | {"files": files})
+            result = self.fleet.dispatch("turn", self.data | {"files": files})
+        self.assertEqual(turns, [[self.data["turn_id"]]] * len(self.prompts))
+        self.assertNotIn(self.data["turn_id"], str(self.prompts))
+        self.assertNotIn(self.data["turn_id"], str(result))
+        return result
 
     def test_read_only_selected_reference_and_no_image(self):
         status, reply = self.infer(

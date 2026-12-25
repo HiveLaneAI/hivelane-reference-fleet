@@ -14,11 +14,12 @@ jobs:
       - run: ruff check .
       - run: uv sync --locked
       - run: uv run --frozen python -c "import kiro_turn"
-      - name: Check the installed heartbeat and loopback Kiro Worker entry point
+      - name: Check the installed heartbeat, loopback Kiro Worker and model transport
         run: |
           uv run --frozen python -I -c "from hivelane_worker.heartbeat import WorkerHeartbeat"
+          uv run --frozen python -I -c "from hivelane_worker.hosted_turn import LocalModel"
           uv run --frozen python -I -m hivelane_worker.hosted --help
-      - name: Check Worker heartbeat, webhook delivery, reply kinds, hosted readiness, turns and owner setup
+      - name: Check heartbeat, webhook delivery, replies, readiness, hosted turn attribution and owner setup
         run: uv run --frozen python -m unittest -v
       - name: Verify the Crew tool loop with real sandbox containers
         run: |
